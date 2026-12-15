@@ -30,7 +30,7 @@ public:
 class SpikeRef {
 public:
   static constexpr uint32_t kAsyncPendingMask =
-      MIP_MTIP | MIP_MEIP | MIP_SEIP;
+      MIP_MTIP | MIP_MEIP | MIP_MSIP | MIP_SEIP;
 
   // rv64 values are taken as they are.
   static reg_t canonical_rv32(xlen_t value) {
@@ -171,6 +171,13 @@ public:
     p->get_state()->mip->backdoor_write_with_mask(kAsyncPendingMask, 0);
   }
 
+  // Inject platform hardware interrupt line levels (MTIP/MEIP/MSIP/seip_ext) into Spike's mip
+  // without touching Spike's software-writable bits (SSIP/STIP in mip->val, seip_sw in mvip).
+  void set_hw_irq_lines(uint32_t hw_mip) {
+    processor_t *p = sim->get_core(0);
+    p->get_state()->mip->backdoor_write_with_mask(kAsyncPendingMask, hw_mip);
+  }
+
   void sync_all_memory_from_dut(const uint32_t *dut_ram, size_t ram_size,
                                 const uint32_t *dut_sdram,
                                 size_t sdram_size) {
@@ -218,11 +225,13 @@ public:
     }
   }
 
-  bool reg_check(const CPU_state &dut_state, uint8_t dut_priv) {
+  bool reg_check(const CPU_state &dut_state, uint8_t dut_priv,
+                 uint32_t dut_visible_mip = 0, bool use_visible_mip = false) {
     processor_t *p = sim->get_core(0);
     state_t *s = p->get_state();
 
     bool pc_mismatch = (xlen_t)s->pc != (xlen_t)dut_state.pc;
+    bool priv_mismatch = (uint8_t)s->prv != dut_priv;
     bool reg_mismatch = false;
     bool mismatches[32] = {false};
 
@@ -256,10 +265,15 @@ public:
       ref_csr_vals[i] = (xlen_t)p->get_csr(implemented_csr_addrs[i]);
       dut_csr_vals[i] = dut_state.csr[i];
     }
-    ref_csr_vals[4] &= ~kAsyncPendingMask;
-    dut_csr_vals[4] &= ~kAsyncPendingMask;
-    ref_csr_vals[17] = ref_csr_vals[4] & 0x00000333u;
-    dut_csr_vals[17] = dut_csr_vals[4] & 0x00000333u;
+    if (use_visible_mip) {
+      dut_csr_vals[4] = dut_visible_mip;
+      dut_csr_vals[17] = dut_visible_mip & (dut_state.csr[8] & 0x00000222u);
+    } else {
+      ref_csr_vals[4] &= ~kAsyncPendingMask;
+      dut_csr_vals[4] &= ~kAsyncPendingMask;
+      ref_csr_vals[17] = ref_csr_vals[4] & 0x00000222u;
+      dut_csr_vals[17] = dut_csr_vals[4] & 0x00000222u;
+    }
 
     for (int i = 0; i < 21; ++i) {
       if (ref_csr_vals[i] != dut_csr_vals[i]) {
@@ -270,7 +284,7 @@ public:
       }
     }
 
-    if (pc_mismatch || reg_mismatch || csr_mismatch) {
+    if (pc_mismatch || priv_mismatch || reg_mismatch || csr_mismatch) {
       // Fetch instructions for context
       uint32_t ref_insn = 0;
       uint32_t dut_insn = 0;
@@ -306,7 +320,8 @@ public:
       std::cout << "\033[1;31m[Difftest Mismatch Detected!]\033[0m"
                 << std::endl;
       std::cout << "Reason:    "
-                << (pc_mismatch ? "PC Mismatch" : "Register Mismatch")
+                << (pc_mismatch ? "PC Mismatch" : priv_mismatch ? "Privilege Mismatch" : csr_mismatch ? "CSR Mismatch" : "Register Mismatch")
+                << " (Ref Priv=" << (int)s->prv << " DUT Priv=" << (int)dut_priv << ")"
                 << std::endl;
       std::cout << "Raw Ref PC: 0x" << std::hex << s->pc << std::dec
                 << std::endl;
@@ -457,7 +472,8 @@ public:
     return true;
   }
 
-  void sync_state(const CPU_state &dut_state, uint8_t privilege) {
+  void sync_state(const CPU_state &dut_state, uint8_t privilege,
+                  uint32_t hw_mip = 0) {
     processor_t *p = sim->get_core(0);
     state_t *s = p->get_state();
 
@@ -486,16 +502,11 @@ public:
         0x301  // csr_misa
     };
 
-    // Synchronize all 21 CSRs
+    // Synchronize all 21 CSRs (software state first, then external hardware IRQ lines)
     for (int i = 0; i < 21; ++i) {
       p->put_csr(csr_map[i], (reg_t)dut_state.csr[i]);
-      reg_t actual = p->get_csr(csr_map[i]);
-      if (actual != (reg_t)dut_state.csr[i]) {
-        std::cout << "[SpikeRef] Sync Info: CSR 0x" << std::hex << csr_map[i]
-                  << " Ref=0x" << actual << " DUT=0x" << dut_state.csr[i]
-                  << std::dec << std::endl;
-      }
     }
+    set_hw_irq_lines(hw_mip);
 
     // Set privilege mode (passing false for 'virt' mode)
     p->set_privilege(privilege, false);

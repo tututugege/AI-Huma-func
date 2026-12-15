@@ -119,6 +119,12 @@ class SpikeRef;
 #ifndef MSTATUS_MPRV
 #define MSTATUS_MPRV (1 << 17)
 #endif
+#ifndef MSTATUS_TVM
+#define MSTATUS_TVM (1 << 20)
+#endif
+#ifndef MSTATUS_TSR
+#define MSTATUS_TSR (1 << 22)
+#endif
 #ifndef MSTATUS_MPP_SHIFT
 #define MSTATUS_MPP_SHIFT 11
 #endif
@@ -209,9 +215,13 @@ public:
   bool M_software_interrupt;
   bool M_timer_interrupt;
   bool M_external_interrupt;
+  bool M_s_software_interrupt = false;  // undelegated S-level IRQs handled in M-mode (D16)
+  bool M_s_timer_interrupt = false;
+  bool M_s_external_interrupt = false;
   bool S_software_interrupt;
   bool S_timer_interrupt;
   bool S_external_interrupt;
+  bool seip_ext = false;                // external SEIP line (PLIC/XPS_INTC), OR'd with sw bit in state.csr[csr_mip] (D12)
 
   bool is_br;
   bool br_taken;
@@ -330,6 +340,7 @@ public:
   void store_word(uint32_t addr, uint32_t data);
   uint32_t visible_mip() const;
   uint32_t visible_sip() const;
+  uint32_t hw_irq_lines() const;
 
 #if FP
   __attribute__((noinline)) void RVFD();   // F/D: loads/stores are folded into RV32IM(); this is OP-FP and the fused multiply-add group

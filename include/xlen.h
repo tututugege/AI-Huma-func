@@ -25,12 +25,14 @@ constexpr unsigned kShamtMask = XLEN - 1;
 inline bool satp_enabled(xlen_t satp) {
   return (satp >> 60) == 8;
 }
-// mstatus / sstatus layouts.  With F/D, SD (bit XLEN-1) follows FS; UXL = SXL = 2 (rv64) are read-only.
-constexpr xlen_t kMstatusWmask = 0x00000000007FF9BBull;
+// mstatus / sstatus layouts (aligned with native Spike RV64GC+Sv39, no N/XS):
+// MSTATUS_WMASK = TSR|TW|TVM|MXR|SUM|MPRV|FS|MPP|SPP|MPIE|SPIE|MIE|SIE (0x007e79aa).
+// SSTATUS_WMASK = MXR|SUM|FS|SPP|SPIE|SIE (0x000c6122); UXL = SXL = 2 (rv64) are read-only; SD follows FS.
+constexpr xlen_t kMstatusWmask = 0x00000000007e79aaull;
 #if FP
-constexpr xlen_t kSstatusMask = 0x80000003000DE133ull;    // visible bits (UXL, SD included)
+constexpr xlen_t kSstatusMask = 0x80000003000c6122ull;    // visible bits (UXL, SD included)
 #else
-constexpr xlen_t kSstatusMask = 0x00000003000DE133ull;    // visible bits (UXL included)
+constexpr xlen_t kSstatusMask = 0x00000003000c6122ull;    // visible bits (UXL included)
 #endif
-constexpr xlen_t kSstatusWmask = 0x00000000000DE133ull;   // writable bits: UXL is read-only (64-bit only)
+constexpr xlen_t kSstatusWmask = 0x00000000000c6122ull;   // writable bits: UXL is read-only (64-bit only)
 constexpr xlen_t kMstatusReset = 0x0000000A00000000ull;

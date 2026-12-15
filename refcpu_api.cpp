@@ -364,9 +364,11 @@ bool refcpu_translate_data(RefCpuContext *ctx, refcpu_xlen_t v_addr, uint32_t ty
   bool ok = true;
   if (ctx != nullptr) {
     const uint32_t mstatus = ctx->cpu.state.csr[csr_mstatus];
-    const uint32_t eff_priv = (type != 0 && (mstatus & MSTATUS_MPRV))
-                                  ? GET_MPP(mstatus)
-                                  : ctx->cpu.privilege;
+    const uint32_t eff_priv =
+        (type != 0 && ctx->cpu.privilege == RISCV_MODE_M &&
+         (mstatus & MSTATUS_MPRV))
+            ? GET_MPP(mstatus)
+            : ctx->cpu.privilege;
     if (satp_enabled(ctx->cpu.state.csr[csr_satp]) && eff_priv != RISCV_MODE_M) {
       ok = ctx->cpu.va2pa(p, v_addr, type);
     }

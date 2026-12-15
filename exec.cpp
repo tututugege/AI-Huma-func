@@ -339,17 +339,21 @@ static inline uint32_t ref_effective_mip(uint32_t mip_reg, uint64_t now,
   return mip_reg;
 }
 
-// Interrupt CSRs per the privileged spec (no N extension): mie holds SSIE/MSIE/STIE/MTIE/SEIE/MEIE (0xaaa); the supervisor
-// views sie / sip show only the bits delegated by mideleg (mideleg itself holds SSI/STI/SEI = 0x222).
-constexpr uint32_t kMieBits = 0x00000aaau, kSBits = 0x00000222u;
+// Interrupt CSRs per the privileged spec (no N extension): mie holds SSIE/MSIE/STIE/MTIE/SEIE/MEIE (0xaaa);
+// mip software-writable bits are SSIP/STIP/SEIP (0x222, D11); mideleg holds SSI/STI/SEI (0x222).
+// medeleg WARL write mask aligned with native Spike RV64GC+Sv39 (D10).
+constexpr uint32_t kMieBits = 0x00000aaau, kSBits = 0x00000222u, kMipWriteMask = 0x00000222u;
+constexpr xlen_t kMedelegMask = 0x000000000000b3feull;
 static inline uint32_t delegated_s_bits(const CPU_state &state) { return state.csr[csr_mideleg] & kSBits; }
 static inline void refresh_sie(CPU_state &state) { state.csr[csr_sie] = state.csr[csr_mie] & delegated_s_bits(state); }
 
 static inline void sync_timer_csrs(CPU_state &state, uint64_t now,
-                                   bool synthesize_timer_interrupt) {
-  state.csr[csr_sip] =
-      ref_effective_mip(state.csr[csr_mip], now, synthesize_timer_interrupt) &
-      delegated_s_bits(state);
+                                   bool synthesize_timer_interrupt,
+                                   bool seip_ext = false) {
+  uint32_t mip_eff =
+      ref_effective_mip(state.csr[csr_mip], now, synthesize_timer_interrupt);
+  if (seip_ext) mip_eff |= MIP_SEIP;
+  state.csr[csr_sip] = mip_eff & delegated_s_bits(state);
 }
 
 static inline uint64_t ref_timer_now(uint64_t now) {
@@ -471,9 +475,23 @@ static inline uint32_t f32_classify_riscv(float32_t f) {
 }
 } // namespace
 
+uint32_t Ref_cpu::hw_irq_lines() const {
+  uint32_t hw = static_cast<uint32_t>(state.csr[csr_mip]) & (MIP_MEIP | MIP_MSIP);
+  if (device_effects_enable && interrupt_delivery_enable &&
+      (sim_time + g_ref_timer_offset) >= g_ref_timer_cmp) {
+    hw |= MIP_MTIP;
+  }
+  if (seip_ext) {
+    hw |= MIP_SEIP;
+  }
+  return hw;
+}
+
 uint32_t Ref_cpu::visible_mip() const {
-  return ref_effective_mip(state.csr[csr_mip], sim_time,
-                           device_effects_enable && interrupt_delivery_enable);
+  uint32_t m = ref_effective_mip(state.csr[csr_mip], sim_time,
+                                 device_effects_enable && interrupt_delivery_enable);
+  if (seip_ext) m |= MIP_SEIP;
+  return m;
 }
 
 uint32_t Ref_cpu::visible_sip() const {
@@ -596,6 +614,10 @@ void Ref_cpu::init(uint32_t reset_pc, const char *image, uint32_t size) {
   state.csr[csr_mstatus] = kMstatusReset;
   state.csr[csr_sstatus] = kMstatusReset & kSstatusMask;
   privilege = 0b11;
+  seip_ext = false;
+  M_software_interrupt = M_timer_interrupt = M_external_interrupt = false;
+  M_s_software_interrupt = M_s_timer_interrupt = M_s_external_interrupt = false;
+  S_software_interrupt = S_timer_interrupt = S_external_interrupt = false;
 
   state.store = false;
   asy = false;
@@ -755,11 +777,9 @@ uint32_t Ref_cpu::xps_intc_read_reg(uint32_t word_addr) const {
 void Ref_cpu::refresh_external_interrupt() {
   const bool global_enable = (xps_intc_mer & 0x3u) == 0x3u;
   const bool pending = global_enable && ((xps_intc_isr & xps_intc_ier) != 0);
-  if (pending) {
-    state.csr[csr_mip] |= MIP_SEIP;
-  } else {
-    state.csr[csr_mip] &= ~MIP_SEIP;
-  }
+  // D12: external SEIP line is tracked separately from software-written seip_sw (state.csr[csr_mip] bit 9).
+  // Dropping the external line never clears seip_sw; visible_mip() / visible_sip() return seip_sw | seip_ext.
+  seip_ext = pending;
   state.csr[csr_sip] = visible_sip();
   if (kLogVerboseXpsIntc && (xps_intc_isr != 0 || xps_intc_ier != 0 ||
                              xps_intc_mer != 0 || pending)) {
@@ -1232,7 +1252,9 @@ void Ref_cpu::RV32A() {
 
   const xlen_t amo_mstatus = state.csr[csr_mstatus];
   const uint32_t amo_eff_priv =
-      (amo_mstatus & MSTATUS_MPRV) ? GET_MPP(amo_mstatus) : privilege;
+      (privilege == RISCV_MODE_M && (amo_mstatus & MSTATUS_MPRV))
+          ? GET_MPP(amo_mstatus)
+          : privilege;
   if (satp_enabled(state.csr[csr_satp]) && amo_eff_priv != RISCV_MODE_M) {
     bool page_fault_1 = !va2pa(p_addr, v_addr, 1);
     bool page_fault_2 = !va2pa(p_addr, v_addr, 2);
@@ -1607,7 +1629,7 @@ void Ref_cpu::fast_run_impl(uint32_t &finished_intervals, uint64_t budget, uint3
   const uint32_t mip0 = state.csr[csr_mip];
   const uint32_t mst0 = state.csr[csr_mstatus];
   constexpr uint32_t kMstatusDataMask = MSTATUS_MPRV | MSTATUS_MPP | MSTATUS_MXR | MSTATUS_SUM;  // what data translation depends on
-  const uint32_t data_priv0 = (mst0 & MSTATUS_MPRV) ? GET_MPP(mst0) : priv;
+  const uint32_t data_priv0 = (priv == RISCV_MODE_M && (mst0 & MSTATUS_MPRV)) ? GET_MPP(mst0) : priv;
   const bool irq_possible = (mip_eff & mie0 & 0x00000AAAu) != 0;  // something is pending and enabled (but not deliverable now)
   // TLB context of a load / store, exactly as va2pa() forms it (access type, effective privilege, MXR, SUM); the TLB
   // is probed inline below and va2pa() is only called on a miss
@@ -2015,7 +2037,7 @@ L_CSR: {
   state.store = false;
   is_io = false;
   force_sync = false;
-  sync_timer_csrs(state, sim_time, device_effects_enable && interrupt_delivery_enable);
+  sync_timer_csrs(state, sim_time, device_effects_enable && interrupt_delivery_enable, seip_ext);
   ilen = 4;   // the fast path only holds 32-bit instructions
   RV32CSR();
   state.gpr[0] = 0;
@@ -2027,10 +2049,11 @@ L_CSR: {
               state.csr[csr_satp] == satp && state.csr[csr_mie] == mie0 && state.csr[csr_mip] == mip0 &&
               ((mst & kMstatusDataMask) == (mst0 & kMstatusDataMask));
     if (ok && irq_possible) {
-      // an interrupt that is pending and enabled may have become deliverable (mstatus.SIE/MIE, ...)
+      // an interrupt that is pending and enabled may have become deliverable (mstatus.SIE/MIE, mideleg, ...)
       evaluate_interrupts(mip_eff);
-      ok = !(M_software_interrupt || M_timer_interrupt || M_external_interrupt || S_software_interrupt ||
-             S_timer_interrupt || S_external_interrupt);
+      ok = !(M_software_interrupt || M_timer_interrupt || M_external_interrupt ||
+             M_s_software_interrupt || M_s_timer_interrupt || M_s_external_interrupt ||
+             S_software_interrupt || S_timer_interrupt || S_external_interrupt);
     }
     if (!ok) {
       pc = state.pc;
@@ -2114,11 +2137,12 @@ void Ref_cpu::fast_run(uint32_t &finished_intervals, uint64_t cap, bool stop_iv,
   // source that changes by itself: when it is enabled and not yet due, run at most until the deadline.
   uint32_t mip_eff = 0;
   if (interrupt_delivery_enable) {
-    mip_eff = ref_effective_mip(state.csr[csr_mip], sim_time, device_effects_enable);
+    mip_eff = visible_mip();
   }
   evaluate_interrupts(mip_eff);
-  if (M_software_interrupt || M_timer_interrupt || M_external_interrupt || S_software_interrupt || S_timer_interrupt ||
-      S_external_interrupt) {
+  if (M_software_interrupt || M_timer_interrupt || M_external_interrupt ||
+      M_s_software_interrupt || M_s_timer_interrupt || M_s_external_interrupt ||
+      S_software_interrupt || S_timer_interrupt || S_external_interrupt) {
     if (g_fast_stats) g_fs.stop[0]++;
     return;
   }
@@ -2137,7 +2161,7 @@ void Ref_cpu::fast_run(uint32_t &finished_intervals, uint64_t cap, bool stop_iv,
     fblocks.resize(kFastBlocks);
   }
   const uint32_t mstatus = state.csr[csr_mstatus];
-  const uint32_t data_priv = (mstatus & MSTATUS_MPRV) ? GET_MPP(mstatus) : privilege;
+  const uint32_t data_priv = (privilege == RISCV_MODE_M && (mstatus & MSTATUS_MPRV)) ? GET_MPP(mstatus) : privilege;
   const bool dx = satp_enabled(state.csr[csr_satp]) && data_priv != RISCV_MODE_M;
   const bool u = privilege == RISCV_MODE_U;
   if (u) {
@@ -2347,6 +2371,9 @@ void Ref_cpu::exec(const SimConfig &config) {
       }
     }
 
+    // Capture platform hardware IRQ lines before RISCV() so native Spike evaluates the exact same IRQ inputs.
+    const uint32_t pre_hw_irq = hw_irq_lines();
+
     // 1. 执行指令
     RISCV();
 
@@ -2370,18 +2397,18 @@ void Ref_cpu::exec(const SimConfig &config) {
         if (state.pc == 0x80000000) {
           spike_ref->sync_all_memory_from_dut(memory, ram_size, sdram_memory,
                                               SDRAM_SIZE);
-          spike_ref->sync_state(state, privilege);
+          spike_ref->sync_state(state, privilege, hw_irq_lines());
           difftest_started = true;
         }
       } else {
         processor_t *ref_core = spike_ref->sim->get_core(0);
         if (is_io || force_sync) {
-          // Device/MMIO instructions and interrupt/CSR transitions are owned
-          // by the DUT model.  Do not let Spike execute them independently;
-          // synchronize the post-commit architectural state instead.
-          spike_ref->sync_state(state, privilege);
+          // Whitelisted sync only: MMIO peripheral accesses (is_io), unimplemented CSR traps,
+          // and csrw misa (D03 RO WARL). Interrupt arbitration, trap delegation, and mip writes
+          // are NOT force-synced — Spike checks them directly.
+          spike_ref->sync_state(state, privilege, hw_irq_lines());
         } else {
-          spike_ref->suppress_async_interrupts();
+          spike_ref->set_hw_irq_lines(pre_hw_irq);
           spike_ref->step(1);
           if (Instruction == INST_WFI) {
             // The DUT and RefCPU implement WFI as a retiring NOP.  Spike may
@@ -2391,7 +2418,7 @@ void Ref_cpu::exec(const SimConfig &config) {
             ref_core->clear_waiting_for_interrupt();
           }
           // Strict check: No automatic recovery. Mismatch = Failure.
-          spike_ref->reg_check(state, privilege);
+          spike_ref->reg_check(state, privilege, visible_mip(), true);
         }
       }
 #endif
@@ -2512,19 +2539,24 @@ void Ref_cpu::exception(xlen_t trap_val) {
   // STrap 处理)
   // 注意：为了代码复用，这里其实可以简化，但为了保持你原有逻辑结构：
 
-  bool medeleg_U_ecall = (medeleg >> 8) & 1;
-  bool medeleg_S_ecall = (medeleg >> 9) & 1;
-  bool medeleg_page_fault_inst = (medeleg >> 12) & 1;
-  bool medeleg_page_fault_load = (medeleg >> 13) & 1;
-  bool medeleg_page_fault_store = (medeleg >> 15) & 1;
-  bool medeleg_illegal_inst = (medeleg >> 2) & 1;
-  bool medeleg_breakpoint = ((medeleg >> 3) & 1) && privilege != 3;  // a trap taken in M mode is never delegated
+  // D19: synchronous exceptions taken in M-mode are NEVER delegated to S-mode.
+  const bool can_deleg = (privilege != RISCV_MODE_M);
+  const bool medeleg_U_ecall          = can_deleg && ((medeleg >> 8) & 1);
+  const bool medeleg_S_ecall          = can_deleg && ((medeleg >> 9) & 1);
+  const bool medeleg_page_fault_inst  = can_deleg && ((medeleg >> 12) & 1);
+  const bool medeleg_page_fault_load  = can_deleg && ((medeleg >> 13) & 1);
+  const bool medeleg_page_fault_store = can_deleg && ((medeleg >> 15) & 1);
+  const bool medeleg_illegal_inst     = can_deleg && ((medeleg >> 2) & 1);
+  const bool medeleg_breakpoint       = can_deleg && ((medeleg >> 3) & 1);
 
-  // 这里直接复用成员变量里的中断状态 (假设RISCV函数刚跑完，状态是新的)
-  // 如果不是，需要重新计算 M_software_interrupt 等
+  const bool m_irq_any =
+      M_external_interrupt || M_software_interrupt || M_timer_interrupt ||
+      M_s_external_interrupt || M_s_software_interrupt || M_s_timer_interrupt;
+  const bool s_irq_any =
+      S_external_interrupt || S_software_interrupt || S_timer_interrupt;
 
   bool MTrap =
-      (M_software_interrupt) || (M_timer_interrupt) || (M_external_interrupt) ||
+      m_irq_any ||
       ((privilege == 0) && !medeleg_U_ecall && ecall) ||
       (ecall && (privilege == 1) && !medeleg_S_ecall) ||
       (ecall && (privilege == 3)) ||
@@ -2534,20 +2566,15 @@ void Ref_cpu::exception(xlen_t trap_val) {
       (illegal_exception && !medeleg_illegal_inst) ||
       (breakpoint_exception && !medeleg_breakpoint);
 
-  bool STrap = S_software_interrupt || S_timer_interrupt ||
-               S_external_interrupt ||
-               (ecall && (privilege == 0) && medeleg_U_ecall) ||
-               (ecall && (privilege == 1) && medeleg_S_ecall) ||
-               (page_fault_inst && medeleg_page_fault_inst) ||
-               (page_fault_load && medeleg_page_fault_load) ||
-               (page_fault_store && medeleg_page_fault_store) ||
-               (illegal_exception && medeleg_illegal_inst) ||
-               (breakpoint_exception && medeleg_breakpoint);
-
-  if (M_software_interrupt || M_timer_interrupt || M_external_interrupt ||
-      S_software_interrupt || S_timer_interrupt || S_external_interrupt) {
-    force_sync = true;
-  }
+  bool STrap =
+      s_irq_any ||
+      (ecall && (privilege == 0) && medeleg_U_ecall) ||
+      (ecall && (privilege == 1) && medeleg_S_ecall) ||
+      (page_fault_inst && medeleg_page_fault_inst) ||
+      (page_fault_load && medeleg_page_fault_load) ||
+      (page_fault_store && medeleg_page_fault_store) ||
+      (illegal_exception && medeleg_illegal_inst) ||
+      (breakpoint_exception && medeleg_breakpoint);
 
   if (kLogUserSyscallSummary && privilege == RISCV_MODE_U && ecall) {
     const uint32_t sysno = state.gpr[17];
@@ -2572,23 +2599,30 @@ void Ref_cpu::exception(xlen_t trap_val) {
     state.csr[csr_mepc] = state.pc;
     xlen_t cause = 0;
 
-    // 计算 MCause
-    bool is_interrupt =
-        M_software_interrupt || M_timer_interrupt || M_external_interrupt;
+    // D16/D17/D18: strict RISC-V Priv §3.1.9 priority:
+    // MEI(11) > MSI(3) > MTI(7) > undelegated SEI(9) > undelegated SSI(1) > undelegated STI(5)
+    bool is_interrupt = m_irq_any;
     if (is_interrupt)
       cause |= kXlenMsb;
 
     uint32_t exception_code = 0;
-    if (M_software_interrupt)
+    if (M_external_interrupt)
+      exception_code = 11;
+    else if (M_software_interrupt)
       exception_code = 3;
     else if (M_timer_interrupt)
       exception_code = 7;
-    else if (M_external_interrupt ||
-             (ecall && privilege == 3 && !medeleg_U_ecall))
+    else if (M_s_external_interrupt)
+      exception_code = 9;
+    else if (M_s_software_interrupt)
+      exception_code = 1;
+    else if (M_s_timer_interrupt)
+      exception_code = 5;
+    else if (ecall && privilege == RISCV_MODE_M)
       exception_code = 11;
-    else if (ecall && privilege == 0 && !medeleg_U_ecall)
+    else if (ecall && privilege == RISCV_MODE_U && !medeleg_U_ecall)
       exception_code = 8;
-    else if (ecall && privilege == 1 && !medeleg_S_ecall)
+    else if (ecall && privilege == RISCV_MODE_S && !medeleg_S_ecall)
       exception_code = 9;
     else if (page_fault_inst && !medeleg_page_fault_inst)
       exception_code = 12;
@@ -2596,9 +2630,9 @@ void Ref_cpu::exception(xlen_t trap_val) {
       exception_code = 13;
     else if (page_fault_store && !medeleg_page_fault_store)
       exception_code = 15;
-    else if (breakpoint_exception)
+    else if (breakpoint_exception && !medeleg_breakpoint)
       exception_code = 3;
-    else if (illegal_exception)
+    else if (illegal_exception && !medeleg_illegal_inst)
       exception_code = 2;
 
     cause |= exception_code;
@@ -2617,8 +2651,7 @@ void Ref_cpu::exception(xlen_t trap_val) {
     if ((mtvec & 1) && (cause & kXlenMsb)) {
       next_pc = (mtvec & ~xlen_t(3)) + 4 * (cause & ~kXlenMsb);
     } else {
-      next_pc =
-          mtvec & ~xlen_t(3); // 这里的MASK可能需要根据Spec确认，通常是清除低2位
+      next_pc = mtvec & ~xlen_t(3);
     }
 
     // 更新 mstatus
@@ -2638,26 +2671,28 @@ void Ref_cpu::exception(xlen_t trap_val) {
         mstatus & kSstatusMask; // sstatus is the supervisor-visible view of mstatus
 
     privilege = 3; // Machine Mode
-    state.csr[csr_mtval] = trap_val;
+    state.csr[csr_mtval] = is_interrupt ? 0 : trap_val;
 
   } else if (STrap) {
     state.csr[csr_sepc] = state.pc;
     xlen_t cause = 0;
 
-    bool is_interrupt =
-        S_software_interrupt || S_timer_interrupt || S_external_interrupt;
+    // D17: strict S-mode interrupt priority: SEI(9) > SSI(1) > STI(5)
+    bool is_interrupt = s_irq_any;
     if (is_interrupt)
       cause |= kXlenMsb;
 
     uint32_t exception_code = 0;
-    if (S_external_interrupt || (ecall && privilege == 1 && medeleg_S_ecall))
+    if (S_external_interrupt)
       exception_code = 9;
-    else if (S_timer_interrupt)
-      exception_code = 5;
-    else if (ecall && privilege == 0 && medeleg_U_ecall)
-      exception_code = 8;
     else if (S_software_interrupt)
       exception_code = 1;
+    else if (S_timer_interrupt)
+      exception_code = 5;
+    else if (ecall && privilege == RISCV_MODE_S && medeleg_S_ecall)
+      exception_code = 9;
+    else if (ecall && privilege == RISCV_MODE_U && medeleg_U_ecall)
+      exception_code = 8;
     else if (page_fault_inst && medeleg_page_fault_inst)
       exception_code = 12;
     else if (page_fault_load && medeleg_page_fault_load)
@@ -2671,8 +2706,7 @@ void Ref_cpu::exception(xlen_t trap_val) {
 
     cause |= exception_code;
     state.csr[csr_scause] = cause;
-    if (kLogUserTrapSummary && privilege == RISCV_MODE_U &&
-        !S_software_interrupt && !S_timer_interrupt && !S_external_interrupt) {
+    if (kLogUserTrapSummary && privilege == RISCV_MODE_U && !s_irq_any) {
       std::cerr << "[RefCPU][U-TRAP->S] pc=0x" << std::hex << state.pc
                 << " cause=0x" << cause << " tval=0x" << trap_val
                 << " sepc=0x" << state.csr[csr_sepc]
@@ -2712,13 +2746,12 @@ void Ref_cpu::exception(xlen_t trap_val) {
     // 写回
     state.csr[csr_sstatus] = sstatus;
     // 更新 mstatus 中对应的位 (SPIE, SIE, SPP 在 mstatus 中也有对应位置)
-    // 简单做法：读出改完的 sstatus，把对应位刷回 mstatus
     const xlen_t mask = kSstatusMask;
     state.csr[csr_mstatus] =
         (state.csr[csr_mstatus] & ~mask) | (sstatus & mask);
 
     privilege = 1; // Supervisor Mode
-    state.csr[csr_stval] = trap_val;
+    state.csr[csr_stval] = is_interrupt ? 0 : trap_val;
 
   } else if (mret) {
     // MIE = MPIE
@@ -2728,7 +2761,12 @@ void Ref_cpu::exception(xlen_t trap_val) {
       mstatus &= ~MSTATUS_MIE;
 
     // Privilege = MPP
-    privilege = GET_MPP(mstatus);
+    const uint8_t target_priv = GET_MPP(mstatus);
+    privilege = target_priv;
+    // D06: MRET clears MPRV when returning to a privilege mode less than M
+    if (target_priv != RISCV_MODE_M) {
+      mstatus &= ~xlen_t(MSTATUS_MPRV);
+    }
 
     // MPIE = 1
     mstatus |= MSTATUS_MPIE;
@@ -2766,10 +2804,11 @@ void Ref_cpu::exception(xlen_t trap_val) {
     sstatus &= ~MSTATUS_SPP;
 
     state.csr[csr_sstatus] = sstatus;
-    // 同步回 mstatus
+    // 同步回 mstatus，且 D06: SRET 恒清零 mstatus.MPRV (bit 17)
     const xlen_t mask = kSstatusMask;
     state.csr[csr_mstatus] =
-        (state.csr[csr_mstatus] & ~mask) | (sstatus & mask);
+        ((state.csr[csr_mstatus] & ~mask) | (sstatus & mask)) &
+        ~xlen_t(MSTATUS_MPRV);
 
     next_pc = state.csr[csr_sepc];
     if (kLogVerboseReturns) {
@@ -2791,69 +2830,67 @@ void Ref_cpu::evaluate_interrupts(uint32_t mip_reg) {
   const bool mstatus_mie = (mstatus & MSTATUS_MIE) != 0;
   const bool mstatus_sie = (mstatus & MSTATUS_SIE) != 0;
 
-  // Every term below needs (mip & mie) of its own bit (MSIP/SSIP/MTIP/STIP/MEIP/SEIP = 0xAAA), so without any such
-  // bit all six flags are false: the common case, evaluated once per instruction.
-  if ((mip_reg & mie_reg & 0x00000AAAu) == 0) {
+  // Every term below needs (mip & mie) of its own bit (MSIP/SSIP/MTIP/STIP/MEIP/SEIP = 0xAAA).
+  const uint32_t pending = mip_reg & mie_reg & 0x00000AAAu;
+  if (pending == 0) {
     M_software_interrupt = M_timer_interrupt = M_external_interrupt = false;
+    M_s_software_interrupt = M_s_timer_interrupt = M_s_external_interrupt = false;
     S_software_interrupt = S_timer_interrupt = S_external_interrupt = false;
     return;
   }
 
-  M_software_interrupt = (mip_reg & MIP_MSIP) && (mie_reg & MIP_MSIP) &&
-                         !(mideleg & MIP_MSIP) &&
-                         (privilege < RISCV_MODE_M || mstatus_mie);
-  M_timer_interrupt = (mip_reg & MIP_MTIP) && (mie_reg & MIP_MTIP) &&
-                      !(mideleg & MIP_MTIP) &&
-                      (privilege < RISCV_MODE_M || mstatus_mie);
-  M_external_interrupt = (mip_reg & MIP_MEIP) && (mie_reg & MIP_MEIP) &&
-                         !(mideleg & MIP_MEIP) &&
-                         (privilege < RISCV_MODE_M || mstatus_mie);
-
+  // D16: M-level IRQs always go to M-mode; S-level IRQs go to S-mode iff delegated by mideleg,
+  // otherwise to M-mode (gated by M-mode global enable).
+  const bool m_irq_enable = (privilege < RISCV_MODE_M) || mstatus_mie;
   const bool s_irq_enable =
-      privilege < RISCV_MODE_S ||
+      (privilege == RISCV_MODE_U) ||
       (privilege == RISCV_MODE_S && mstatus_sie);
-  S_software_interrupt =
-      (((mip_reg & MIP_MSIP) && (mie_reg & MIP_MSIP) &&
-        (mideleg & MIP_MSIP)) ||
-       ((mip_reg & MIP_SSIP) && (mie_reg & MIP_SSIP))) &&
-      privilege < RISCV_MODE_M && s_irq_enable;
-  S_timer_interrupt =
-      (((mip_reg & MIP_MTIP) && (mie_reg & MIP_MTIP) &&
-        (mideleg & MIP_MTIP)) ||
-       ((mip_reg & MIP_STIP) && (mie_reg & MIP_STIP))) &&
-      privilege < RISCV_MODE_M && s_irq_enable;
-  S_external_interrupt =
-      (((mip_reg & MIP_MEIP) && (mie_reg & MIP_MEIP) &&
-        (mideleg & MIP_MEIP)) ||
-       ((mip_reg & MIP_SEIP) && (mie_reg & MIP_SEIP))) &&
-      privilege < RISCV_MODE_M && s_irq_enable;
+
+  M_external_interrupt   = ((pending & MIP_MEIP) != 0) && m_irq_enable;
+  M_software_interrupt   = ((pending & MIP_MSIP) != 0) && m_irq_enable;
+  M_timer_interrupt      = ((pending & MIP_MTIP) != 0) && m_irq_enable;
+  M_s_external_interrupt = ((pending & MIP_SEIP) != 0) && !(mideleg & MIP_SEIP) && m_irq_enable;
+  M_s_software_interrupt = ((pending & MIP_SSIP) != 0) && !(mideleg & MIP_SSIP) && m_irq_enable;
+  M_s_timer_interrupt    = ((pending & MIP_STIP) != 0) && !(mideleg & MIP_STIP) && m_irq_enable;
+
+  S_external_interrupt   = ((pending & MIP_SEIP) != 0) && ((mideleg & MIP_SEIP) != 0) && s_irq_enable;
+  S_software_interrupt   = ((pending & MIP_SSIP) != 0) && ((mideleg & MIP_SSIP) != 0) && s_irq_enable;
+  S_timer_interrupt      = ((pending & MIP_STIP) != 0) && ((mideleg & MIP_STIP) != 0) && s_irq_enable;
 }
 
 bool Ref_cpu::take_forced_interrupt(xlen_t cause, uint8_t target_privilege,
                                     uint32_t pending_snapshot) {
   constexpr xlen_t kInterruptBit = kXlenMsb;   // the interrupt flag of mcause / scause (bit XLEN-1)
-  constexpr uint32_t kPendingMask = kMieBits;
   if ((cause & kInterruptBit) == 0) {
     return false;
   }
 
-  state.csr[csr_mip] = (state.csr[csr_mip] & ~kPendingMask) |
-                       (pending_snapshot & kPendingMask);
-  state.csr[csr_sip] = state.csr[csr_mip] & delegated_s_bits(state);
-  evaluate_interrupts(state.csr[csr_mip]);
+  // D12: preserve software-written bits (0x222, including seip_sw) in state.csr[csr_mip];
+  // evaluate interrupt arbitration directly on the effective pending_snapshot from DUT.
+  const uint32_t hw_only_mask = kMieBits & ~kMipWriteMask;  // MSIP | MTIP | MEIP
+  state.csr[csr_mip] = (state.csr[csr_mip] & ~hw_only_mask) |
+                       (pending_snapshot & hw_only_mask);
+  seip_ext = ((pending_snapshot & MIP_SEIP) != 0) &&
+             ((state.csr[csr_mip] & MIP_SEIP) == 0);
+  state.csr[csr_sip] = pending_snapshot & delegated_s_bits(state);
+  evaluate_interrupts(pending_snapshot);
 
   struct Candidate {
     bool active;
     uint8_t privilege;
     uint32_t code;
   };
+  // D16/D17: strict RISC-V Priv §3.1.9 interrupt priority order
   const Candidate candidates[] = {
-      {M_software_interrupt, RISCV_MODE_M, 3u},
-      {M_timer_interrupt, RISCV_MODE_M, 7u},
-      {M_external_interrupt, RISCV_MODE_M, 11u},
-      {S_external_interrupt, RISCV_MODE_S, 9u},
-      {S_timer_interrupt, RISCV_MODE_S, 5u},
-      {S_software_interrupt, RISCV_MODE_S, 1u},
+      {M_external_interrupt,   RISCV_MODE_M, 11u},
+      {M_software_interrupt,   RISCV_MODE_M, 3u},
+      {M_timer_interrupt,      RISCV_MODE_M, 7u},
+      {M_s_external_interrupt, RISCV_MODE_M, 9u},
+      {M_s_software_interrupt, RISCV_MODE_M, 1u},
+      {M_s_timer_interrupt,    RISCV_MODE_M, 5u},
+      {S_external_interrupt,   RISCV_MODE_S, 9u},
+      {S_software_interrupt,   RISCV_MODE_S, 1u},
+      {S_timer_interrupt,      RISCV_MODE_S, 5u},
   };
 
   const xlen_t requested_code = cause & ~kInterruptBit;
@@ -2884,7 +2921,7 @@ bool Ref_cpu::take_forced_interrupt(xlen_t cause, uint8_t target_privilege,
 
 void Ref_cpu::RISCV() {
   sync_timer_csrs(state, sim_time,
-                  device_effects_enable && interrupt_delivery_enable);
+                  device_effects_enable && interrupt_delivery_enable, seip_ext);
   if (privilege == RISCV_MODE_U) {
     if (current_bb_len == 0) {
       current_bb_head_pc = state.pc;
@@ -3029,47 +3066,55 @@ void Ref_cpu::RISCV() {
   uint32_t opcode = BITS(Instruction, 6, 0);
 
   bool ecall = (Instruction == INST_ECALL);
-  bool mret = (Instruction == INST_MRET);
-  bool sret = (Instruction == INST_SRET);
+  const bool mret_raw = (Instruction == INST_MRET);
+  const bool sret_raw = (Instruction == INST_SRET);
+  // D05: MRET is only legal in M-mode; SRET is legal in M-mode or S-mode with mstatus.TSR==0.
+  const bool mret_illegal = mret_raw && (privilege != RISCV_MODE_M);
+  const bool sret_illegal =
+      sret_raw && (privilege == RISCV_MODE_U ||
+                   (privilege == RISCV_MODE_S &&
+                    (state.csr[csr_mstatus] & MSTATUS_TSR) != 0));
+  bool mret = mret_raw && !mret_illegal;
+  bool sret = sret_raw && !sret_illegal;
 
   // === 优化 2: 快速读取 CSR 状态 ===
   uint32_t mie_reg = state.csr[csr_mie];
-  uint32_t mip_reg = ref_effective_mip(state.csr[csr_mip], sim_time,
-                                       device_effects_enable &&
-                                           interrupt_delivery_enable);
-  if (!interrupt_delivery_enable) {
-    mip_reg = 0;
-  }
+  uint32_t mip_reg = interrupt_delivery_enable ? visible_mip() : 0u;
 
   // Fast path: no interrupt bit is both pending and enabled (0xAAA = MSIP/SSIP/MTIP/STIP/MEIP/SEIP) and the
-  // instruction is not ecall/mret/sret.  Then every interrupt flag is false and no trap is taken here (page_fault_inst
-  // returned above, illegal_exception is still false), exactly what the general path below computes.
+  // instruction is not ecall/mret/sret.
+  bool irq_taken = false;
   if ((mip_reg & mie_reg & 0x00000AAAu) == 0 && !ecall && !mret && !sret) {
     M_software_interrupt = M_timer_interrupt = M_external_interrupt = false;
+    M_s_software_interrupt = M_s_timer_interrupt = M_s_external_interrupt = false;
     S_software_interrupt = S_timer_interrupt = S_external_interrupt = false;
     asy = false;
   } else {
     uint32_t medeleg = state.csr[csr_medeleg];
+    const bool can_deleg = (privilege != RISCV_MODE_M);
 
     // 异常委托位 (Exceptions)
-    bool medeleg_U_ecall = (medeleg >> 8) & 1;
-    bool medeleg_S_ecall = (medeleg >> 9) & 1;
-    // bool medeleg_M_ecall = (medeleg >> 11) & 1; // 通常M-ecall不委托
-
-    bool medeleg_page_fault_inst = (medeleg >> 12) & 1;
+    bool medeleg_U_ecall = can_deleg && ((medeleg >> 8) & 1);
+    bool medeleg_S_ecall = can_deleg && ((medeleg >> 9) & 1);
+    bool medeleg_page_fault_inst = can_deleg && ((medeleg >> 12) & 1);
 
     evaluate_interrupts(mip_reg);
+    const bool m_irq_any = M_external_interrupt || M_software_interrupt ||
+                           M_timer_interrupt || M_s_external_interrupt ||
+                           M_s_software_interrupt || M_s_timer_interrupt;
+    const bool s_irq_any = S_external_interrupt || S_software_interrupt ||
+                           S_timer_interrupt;
+    irq_taken = m_irq_any || s_irq_any;
 
     // Trap 判断
     bool MTrap =
-        M_software_interrupt || M_timer_interrupt || M_external_interrupt ||
+        m_irq_any ||
         ((privilege == 0) && !medeleg_U_ecall && ecall) || // ecall from U
         ((privilege == 1) && !medeleg_S_ecall && ecall) || // ecall from S
         ((privilege == 3) && ecall) ||                     // ecall from M
         (page_fault_inst && !medeleg_page_fault_inst) || illegal_exception;
 
-    bool STrap = S_software_interrupt || S_timer_interrupt ||
-                 S_external_interrupt ||
+    bool STrap = s_irq_any ||
                  ((privilege == 0) && medeleg_U_ecall && ecall) ||
                  ((privilege == 1) && medeleg_S_ecall && ecall) ||
                  (page_fault_inst && medeleg_page_fault_inst);
@@ -3080,7 +3125,11 @@ void Ref_cpu::RISCV() {
   if (page_fault_inst) {
     exception(state.pc);
     return;
-  } else if (illegal_exception) {
+  } else if (irq_taken) {
+    exception(0);
+    return;
+  } else if (illegal_exception || mret_illegal || sret_illegal) {
+    illegal_exception = true;
     exception(inst_tval());
     return;
   } else if (asy || Instruction == INST_ECALL) {
@@ -3157,7 +3206,19 @@ void Ref_cpu::RV32CSR() {
   if (funct3 == 0) {
     const bool is_sfence_vma =
         BITS(Instruction, 31, 25) == 0b0001001 && rd == 0;
-    if (Instruction == INST_WFI || is_sfence_vma) {
+    if (Instruction == INST_WFI) {
+      state.pc = next_pc;
+      return;
+    }
+    if (is_sfence_vma) {
+      // D07: SFENCE.VMA is illegal in U-mode, and in S-mode when mstatus.TVM=1.
+      if (privilege == RISCV_MODE_U ||
+          (privilege == RISCV_MODE_S &&
+           (state.csr[csr_mstatus] & MSTATUS_TVM) != 0)) {
+        illegal_exception = true;
+        exception(inst_tval());
+        return;
+      }
       state.pc = next_pc;
       return;
     }
@@ -3227,6 +3288,21 @@ void Ref_cpu::RV32CSR() {
     exception(inst_tval());
     return;
   } else {
+    // D01: CSR privilege check (csr_addr[9:8] > privilege) + mstatus.TVM=1 S-mode satp trap.
+    // D02: Read-only CSR (csr_addr[11:10] == 2'b11) write traps illegal_inst.
+    const uint32_t csr_min_priv = (csr_addr >> 8) & 3u;
+    const bool csr_is_ro = ((csr_addr >> 10) & 3u) == 3u;
+    const bool tvm_satp_illegal =
+        (csr_addr == number_satp) && (privilege == RISCV_MODE_S) &&
+        ((state.csr[csr_mstatus] & MSTATUS_TVM) != 0);
+    if (privilege < csr_min_priv || (we && csr_is_ro) || tvm_satp_illegal) {
+      if (external_csr_read.valid && external_csr_read.address == csr_addr) {
+        external_csr_read = {};
+      }
+      illegal_exception = true;
+      exception(inst_tval());
+      return;
+    }
 
     int csr_idx = cvt_number_to_csr(csr_addr);
     const bool use_external_csr_read =
@@ -3235,14 +3311,9 @@ void Ref_cpu::RV32CSR() {
     if (use_external_csr_read) {
       observed_csr_value = external_csr_read.value;
     } else if (csr_addr == number_mip) {
-      observed_csr_value =
-          ref_effective_mip(state.csr[csr_mip], sim_time,
-                            device_effects_enable && interrupt_delivery_enable);
+      observed_csr_value = visible_mip();
     } else if (csr_addr == number_sip) {
-      observed_csr_value =
-          ref_effective_mip(state.csr[csr_mip], sim_time,
-                            device_effects_enable && interrupt_delivery_enable) &
-          delegated_s_bits(state);
+      observed_csr_value = visible_sip();
     } else {
       observed_csr_value = state.csr[csr_idx];
     }
@@ -3252,7 +3323,13 @@ void Ref_cpu::RV32CSR() {
     }
 
     if (we) {
-      xlen_t old_val = observed_csr_value;
+      // D12: for mip/sip csrrs/csrrc RMW, old_val MUST read seip_sw (state.csr[csr_mip]) only,
+      // NOT seip_ext! Otherwise csrrs mip, SSIP while seip_ext=1 would latch seip_sw=1.
+      xlen_t old_val = (csr_idx == csr_mip)
+                           ? state.csr[csr_mip]
+                           : (csr_idx == csr_sip)
+                                 ? (state.csr[csr_mip] & delegated_s_bits(state))
+                                 : observed_csr_value;
       if (wcmd == CSR_W) {
         csr_wdata = wdata;
       } else if (wcmd == CSR_S) {
@@ -3272,23 +3349,19 @@ void Ref_cpu::RV32CSR() {
         refresh_sie(state);
 
       } else if (csr_idx == csr_mip || csr_idx == csr_sip) {
-        xlen_t mip_mask = 0x00000a2au; // DUT write mask 0xbbb minus MTIP: MTIP is derived from mtimecmp; a sticky copy (written back by csrs mip) caused a timer interrupt storm under OpenSBI
-        const xlen_t sip_mask = delegated_s_bits(state);   // supervisor view: delegated SEIP / STIP / SSIP
+        // D11: mip software write mask is 0x222 (SSIP/STIP/SEIP only; MSIP/MTIP/MEIP are RO).
+        const xlen_t mip_mask = kMipWriteMask;
+        const xlen_t sip_mask = delegated_s_bits(state);
 
         if (csr_idx == csr_sip) {
-          const xlen_t writable = static_cast<uint32_t>(MIP_SSIP) & sip_mask;   // sip: only SSIP, and only if delegated
+          const xlen_t writable = static_cast<uint32_t>(MIP_SSIP) & sip_mask;
           state.csr[csr_mip] =
               (state.csr[csr_mip] & ~writable) | (csr_wdata & writable);
         } else {
           state.csr[csr_mip] =
               (state.csr[csr_mip] & ~mip_mask) | (csr_wdata & mip_mask);
         }
-        force_sync = true;
-        state.csr[csr_sip] =
-            ref_effective_mip(state.csr[csr_mip], sim_time,
-                              device_effects_enable &&
-                                  interrupt_delivery_enable) &
-            sip_mask;
+        state.csr[csr_sip] = visible_sip();
         if (kLogVerboseCsrMip &&
             ((csr_wdata & (MIP_STIP | MIP_SSIP)) != 0 ||
              ((old_val ^ state.csr[csr_mip]) & (MIP_STIP | MIP_SSIP)) != 0)) {
@@ -3305,28 +3378,39 @@ void Ref_cpu::RV32CSR() {
         const xlen_t sstatus_mask = kSstatusMask;
 
         if (csr_idx == csr_sstatus) {
-          // sstatus 写入：仅修改 mstatus 中属于 sstatus 掩码范围内的位
           state.csr[csr_mstatus] = (state.csr[csr_mstatus] & ~kSstatusWmask) |
                                    (csr_wdata & kSstatusWmask);
         } else {
-          // mstatus 写入：应用 mstatus 写掩码
           state.csr[csr_mstatus] = (state.csr[csr_mstatus] & ~mstatus_mask) |
                                    (csr_wdata & mstatus_mask);
+          // D14: mstatus.MPP == 2'b10 (reserved) always legalizes to 2'b00 (U), matching native Spike.
+          if (((state.csr[csr_mstatus] >> MSTATUS_MPP_SHIFT) & 3u) == 2u) {
+            state.csr[csr_mstatus] &= ~xlen_t(MSTATUS_MPP);
+          }
         }
 #if FP
         sync_sd();
 #endif
-        // 同步更新 sstatus 影子值
         state.csr[csr_sstatus] = state.csr[csr_mstatus] & sstatus_mask;
 
       } else if (csr_idx == csr_mideleg) {
         state.csr[csr_mideleg] = csr_wdata & kSBits;
         refresh_sie(state);
-        state.csr[csr_sip] = visible_mip() & delegated_s_bits(state);
-      } else if (RVC && csr_idx == csr_medeleg) {
-        state.csr[csr_idx] = csr_wdata & ~xlen_t(1);   // instruction-address-misaligned cannot occur with C: its delegation bit is read-only 0
-      } else if (RVC && (csr_idx == csr_mepc || csr_idx == csr_sepc)) {
-        state.csr[csr_idx] = csr_wdata & ~xlen_t(1);   // with C only bit 0 of the return address is forced to 0 (without: bits 1:0)
+        state.csr[csr_sip] = visible_sip();
+      } else if (csr_idx == csr_medeleg) {
+        // D10: medeleg WARL write mask == 0xb3fe (matching native Spike RV64GC+Sv39)
+        state.csr[csr_idx] = csr_wdata & kMedelegMask;
+      } else if (csr_idx == csr_mepc || csr_idx == csr_sepc) {
+        // D04: RVC=1 clears bit 0; RVC=0 clears bits [1:0]
+        state.csr[csr_idx] = csr_wdata & ~(RVC ? xlen_t(1) : xlen_t(3));
+      } else if (csr_idx == csr_mtvec || csr_idx == csr_stvec) {
+        // D15: mtvec/stvec WARL: clear bit 1 (MODE 2->0, 3->1), preserve base [63:2]
+        state.csr[csr_idx] = csr_wdata & ~xlen_t(2);
+      } else if (csr_idx == csr_misa) {
+        // D03: misa is hardwired read-only WARL (ignore software writes).
+#ifdef ENABLE_SPIKE
+        force_sync = true;  // WARL whitelist: Spike allows mutating misa extension bits; AI-Huma hardwires misa RO
+#endif
       } else if (csr_idx == csr_satp && (csr_wdata >> 60) != 0 && (csr_wdata >> 60) != 8) {
         // unsupported translation mode: the write has no effect (Sv48/Sv57 are not implemented)
       } else {
@@ -3651,7 +3735,9 @@ void Ref_cpu::RV32IM() {
 
     const xlen_t load_mstatus = state.csr[csr_mstatus];
     const uint32_t load_eff_priv =
-        (load_mstatus & MSTATUS_MPRV) ? GET_MPP(load_mstatus) : privilege;
+        (privilege == RISCV_MODE_M && (load_mstatus & MSTATUS_MPRV))
+            ? GET_MPP(load_mstatus)
+            : privilege;
     if (satp_enabled(state.csr[csr_satp]) && load_eff_priv != RISCV_MODE_M) {
       page_fault_load = !va2pa(p_addr, v_addr, 1);
     } else {
@@ -3729,7 +3815,9 @@ void Ref_cpu::RV32IM() {
 
     const xlen_t store_mstatus = state.csr[csr_mstatus];
     const uint32_t store_eff_priv =
-        (store_mstatus & MSTATUS_MPRV) ? GET_MPP(store_mstatus) : privilege;
+        (privilege == RISCV_MODE_M && (store_mstatus & MSTATUS_MPRV))
+            ? GET_MPP(store_mstatus)
+            : privilege;
     if (satp_enabled(state.csr[csr_satp]) && store_eff_priv != RISCV_MODE_M) {
       page_fault_store = !va2pa(p_addr, v_addr, 2);
     } else {
@@ -4213,8 +4301,8 @@ bool Ref_cpu::va2pa(uint32_t &p_addr, xlen_t v_addr, uint32_t type) {
   if (force_pf_type == int(type)) { force_pf_type = -1; return false; }
   const xlen_t mstatus = state.csr[csr_mstatus];
   const xlen_t satp = state.csr[csr_satp];
-  uint32_t eff_priv = privilege;  // as in va2pa_walk: MPRV applies to everything but instruction fetch
-  if (type != 0 && (mstatus & MSTATUS_MPRV)) {
+  uint32_t eff_priv = privilege;  // as in va2pa_walk: MPRV applies only in M-mode and not to instruction fetch (D06)
+  if (type != 0 && privilege == RISCV_MODE_M && (mstatus & MSTATUS_MPRV)) {
     eff_priv = (mstatus >> MSTATUS_MPP_SHIFT) & 0x3;
   }
   const uint32_t ctx = (type & 3u) | (eff_priv << 2) | ((mstatus & MSTATUS_MXR) ? 16u : 0u) |
@@ -4247,7 +4335,7 @@ bool Ref_cpu::va2pa_walk(uint32_t &p_addr, xlen_t v_addr, uint32_t type) {
   const bool sum = (mstatus & MSTATUS_SUM) != 0;
   const bool mprv = (mstatus & MSTATUS_MPRV) != 0;
   int eff_priv = privilege;
-  if (type != 0 && mprv) {
+  if (type != 0 && privilege == RISCV_MODE_M && mprv) {
     eff_priv = (mstatus >> MSTATUS_MPP_SHIFT) & 0x3;
   }
 
