@@ -13,7 +13,7 @@ XLEN=64 FP=1 RVC=1 SPIKE_SRC=~/rv64spec/riscv-isa-sim SPIKE_BUILD=~/rv64spec/ris
 REF_UNBUF=1 REF_MAX_INSTS=<n> ~/rv64spec/fm_spike64/a.out --image <image.bin> --diff
 ```
 
-- **集群 / NFS 现成静态版**（`compute-node`~`10` 与本机通用）：`$CLUSTER_DATA_DIR/tools/spike/bin/fm_spike64`（源码在 `$CLUSTER_DATA_DIR/tools/riscv-isa-sim/`，详见总仓 `docs/SERVER.md`）。
+- **集群 / 共享存储现成静态版**（计算节点与本机通用）：`$CLUSTER_DATA_DIR/tools/spike/bin/fm_spike64`（源码位于 `$CLUSTER_DATA_DIR/tools/riscv-isa-sim/`）。
 - **随机压力对拍**：可用 `rtl/tools/fuzz/fuzz_run.py --spike-fm <a.out>` 并行扫数千个 RV64GC 随机程序（2026-11-25 实测 500/500 PASS）。
 
 ## 2. Spike 配置与已知平台差异
