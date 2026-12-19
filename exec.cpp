@@ -2177,7 +2177,7 @@ void Ref_cpu::exec(const SimConfig &config) {
   // Initialize Spike Reference Simulator if enabled
 #ifdef ENABLE_SPIKE
   if (config.difftest) {
-    spike_ref = std::make_unique<SpikeRef>((FP ? (RVC ? "rv64imafdcb_zbc_zbkb_zbkx" : "rv64imafdb_zbc_zbkb_zbkx") : (RVC ? "rv64imacb_zbc_zbkb_zbkx" : "rv64imab_zbc_zbkb_zbkx")), 0x80000000, 0x80000000,
+    spike_ref = std::make_unique<SpikeRef>((FP ? (RVC ? "rv64imafdcb_zbc_zbkb_zbkx_zicond" : "rv64imafdb_zbc_zbkb_zbkx_zicond") : (RVC ? "rv64imacb_zbc_zbkb_zbkx_zicond" : "rv64imab_zbc_zbkb_zbkx_zicond")), 0x80000000, 0x80000000,
                                            config.image_file.c_str());
   }
 #else
@@ -3951,13 +3951,14 @@ void Ref_cpu::RV32IM() {
         }
         break;
       }
-      case 5: { // srl, sra, ror, bext, minu
+      case 5: { // srl, sra, ror, bext, minu, czero.eqz
         const uint32_t shift = reg_rdata2 & kShamtMask;
         if (funct7 == 0) wr(reg_rdata1 >> shift);
         else if (funct7 == 0x20) wr(static_cast<xlen_t>(s_rdata1 >> shift));
         else if (funct7 == 0x30) wr(xlen_ror(reg_rdata1, shift));
         else if (funct7 == 0x24) wr((reg_rdata1 >> shift) & 1);
         else if (funct7 == 0x05) wr((reg_rdata1 < reg_rdata2) ? reg_rdata1 : reg_rdata2);
+        else if (funct7 == 0x07) wr(reg_rdata2 == 0 ? 0 : reg_rdata1);
         break;
       }
       case 6: { // or, orn, max, sh3add
@@ -3967,11 +3968,12 @@ void Ref_cpu::RV32IM() {
         else if (funct7 == 0x10) wr(reg_rdata2 + (reg_rdata1 << 3));
         break;
       }
-      case 7: { // and, andn, maxu, packh
+      case 7: { // and, andn, maxu, packh, czero.nez
         if (funct7 == 0) wr(reg_rdata1 & reg_rdata2);
         else if (funct7 == 0x20) wr(reg_rdata1 & (~reg_rdata2));
         else if (funct7 == 0x05) wr((reg_rdata1 > reg_rdata2) ? reg_rdata1 : reg_rdata2);
         else if (funct7 == 0x04) wr((reg_rdata1 & 0xFF) | ((reg_rdata2 & 0xFF) << 8));
+        else if (funct7 == 0x07) wr(reg_rdata2 != 0 ? 0 : reg_rdata1);
         break;
       }
       }
