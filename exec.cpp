@@ -1377,6 +1377,12 @@ enum FastOp : uint8_t {
   F_MUL, F_MULH, F_MULHSU, F_MULHU, F_DIV, F_DIVU, F_REM, F_REMU,
   // rv64 only (never produced by the rv32 decode)
   F_ADDIW, F_SLLIW, F_SRLIW, F_SRAIW, F_ADDW, F_SUBW, F_SLLW, F_SRLW, F_SRAW, F_MULW, F_DIVW, F_DIVUW, F_REMW, F_REMUW,
+  // Zicond + Zba + Zbb + Zbs hot ops
+  F_CZERO_EQZ, F_CZERO_NEZ,
+  F_SH1ADD, F_SH2ADD, F_SH3ADD, F_ADD_UW, F_SH1ADD_UW, F_SH2ADD_UW, F_SH3ADD_UW, F_SLLI_UW,
+  F_SEXT_B, F_SEXT_H, F_ZEXT_H, F_ANDN, F_ORN, F_XNOR, F_MIN, F_MINU, F_MAX, F_MAXU,
+  F_ROL, F_ROR, F_RORI, F_ROLW, F_RORW, F_RORIW, F_CLZ, F_CTZ, F_CPOP, F_REV8,
+  F_BSET, F_BCLR, F_BINV, F_BEXT, F_BSETI, F_BCLRI, F_BINVI, F_BEXTI,
   // fused pairs (produced only by the fusion pass, never by decode): the first slot runs both instructions
 #define X(a, b) F_##a##_##b,
   FUSE_LIST_NC(X) FUSE_LIST_C(X)
@@ -1395,7 +1401,7 @@ const uint64_t g_digest_every =
 const bool g_fast_stats = std::getenv("REF_FAST_STATS") != nullptr;
 struct FastStats {
   uint64_t fast_insts = 0, runs = 0, blocks = 0, stop[8] = {0}, slow_op[128 * 8] = {0};
-  uint64_t pair[128][128] = {};  // dynamic count of adjacent op pairs inside executed blocks
+  uint64_t pair[256][256] = {};  // dynamic count of adjacent op pairs inside executed blocks
   ~FastStats() {
     if (!g_fast_stats) return;
     fprintf(stderr,
@@ -1407,8 +1413,8 @@ struct FastStats {
     for (int pass = 0; pass < 24; pass++) {
       int bi = -1, bj = -1;
       uint64_t bc = 0;
-      for (int i = 0; i < 128; i++)
-        for (int j = 0; j < 128; j++)
+      for (int i = 0; i < 256; i++)
+        for (int j = 0; j < 256; j++)
           if (pair[i][j] > bc) { bc = pair[i][j]; bi = i; bj = j; }
       if (bi < 0) break;
       fprintf(stderr, "[fast]   pair op%d,op%d : %llu\n", bi, bj, (unsigned long long)bc);
@@ -1524,10 +1530,24 @@ void fast_decode(uint32_t in, Ref_cpu::FastInsn &e) {
     case 4: op = F_XORI; break;
     case 6: op = F_ORI; break;
     case 7: op = F_ANDI; break;
-    case 1: if (f7s == 0) { op = F_SLLI; e.imm &= kShamtMask; } break;
+    case 1:
+      if (f7s == 0) { op = F_SLLI; e.imm &= kShamtMask; }
+      else if (f7 == 0x30) {
+        if (e.rs2 == 0) op = F_CLZ;
+        else if (e.rs2 == 1) op = F_CTZ;
+        else if (e.rs2 == 2) op = F_CPOP;
+        else if (e.rs2 == 4) op = F_SEXT_B;
+        else if (e.rs2 == 5) op = F_SEXT_H;
+      } else if (f7s == 0x14) { op = F_BSETI; e.imm &= kShamtMask; }
+      else if (f7s == 0x24) { op = F_BCLRI; e.imm &= kShamtMask; }
+      else if (f7s == 0x34) { op = F_BINVI; e.imm &= kShamtMask; }
+      break;
     case 5:
       if (f7s == 0) { op = F_SRLI; e.imm &= kShamtMask; }
       else if (f7s == 0x20) { op = F_SRAI; e.imm &= kShamtMask; }
+      else if (f7s == 0x30) { op = F_RORI; e.imm &= kShamtMask; }
+      else if (f7s == 0x24) { op = F_BEXTI; e.imm &= kShamtMask; }
+      else if (f7 == 0x35u && e.rs2 == 24) { op = F_REV8; }
       break;
     }
     break;
@@ -1540,17 +1560,46 @@ void fast_decode(uint32_t in, Ref_cpu::FastInsn &e) {
       op = b[f3];
     } else if (f7 == 0x20) {
       if (f3 == 0) op = F_SUB;
+      else if (f3 == 4) op = F_XNOR;
       else if (f3 == 5) op = F_SRA;
+      else if (f3 == 6) op = F_ORN;
+      else if (f3 == 7) op = F_ANDN;
+    } else if (f7 == 0x10) {
+      if (f3 == 2) op = F_SH1ADD;
+      else if (f3 == 4) op = F_SH2ADD;
+      else if (f3 == 6) op = F_SH3ADD;
+    } else if (f7 == 0x05) {
+      if (f3 == 4) op = F_MIN;
+      else if (f3 == 5) op = F_MINU;
+      else if (f3 == 6) op = F_MAX;
+      else if (f3 == 7) op = F_MAXU;
+    } else if (f7 == 0x07) {
+      if (f3 == 5) op = F_CZERO_EQZ;
+      else if (f3 == 7) op = F_CZERO_NEZ;
+    } else if (f7 == 0x30) {
+      if (f3 == 1) op = F_ROL;
+      else if (f3 == 5) op = F_ROR;
+    } else if (f7 == 0x14) {
+      if (f3 == 1) op = F_BSET;
+    } else if (f7 == 0x24) {
+      if (f3 == 1) op = F_BCLR;
+      else if (f3 == 5) op = F_BEXT;
+    } else if (f7 == 0x34) {
+      if (f3 == 1) op = F_BINV;
     }
     break;
   case 0b0011011:  // OP-IMM-32
     e.imm = immI(in);
     switch (f3) {
     case 0: op = F_ADDIW; break;
-    case 1: if (f7 == 0) { op = F_SLLIW; e.imm &= 0x1F; } break;
+    case 1:
+      if (f7 == 0) { op = F_SLLIW; e.imm &= 0x1F; }
+      else if (f7s == 0x04) { op = F_SLLI_UW; e.imm &= 0x3F; }
+      break;
     case 5:
       if (f7 == 0) { op = F_SRLIW; e.imm &= 0x1F; }
       else if (f7 == 0x20) { op = F_SRAIW; e.imm &= 0x1F; }
+      else if (f7 == 0x30) { op = F_RORIW; e.imm &= 0x1F; }
       break;
     }
     break;
@@ -1570,6 +1619,16 @@ void fast_decode(uint32_t in, Ref_cpu::FastInsn &e) {
     } else if (f7 == 0x20) {
       if (f3 == 0) op = F_SUBW;
       else if (f3 == 5) op = F_SRAW;
+    } else if (f7 == 0x04) {
+      if (f3 == 0) op = F_ADD_UW;
+      else if (f3 == 4 && e.rs2 == 0) op = F_ZEXT_H;
+    } else if (f7 == 0x10) {
+      if (f3 == 2) op = F_SH1ADD_UW;
+      else if (f3 == 4) op = F_SH2ADD_UW;
+      else if (f3 == 6) op = F_SH3ADD_UW;
+    } else if (f7 == 0x30) {
+      if (f3 == 1) op = F_ROLW;
+      else if (f3 == 5) op = F_RORW;
     }
     break;
   case number_9_opcode_fence: op = F_NOP; break;
@@ -1606,6 +1665,11 @@ void Ref_cpu::fast_run_impl(uint32_t &finished_intervals, uint64_t budget, uint3
       &&L_MUL, &&L_MULH, &&L_MULHSU, &&L_MULHU, &&L_DIV, &&L_DIVU, &&L_REM, &&L_REMU,
       &&L_ADDIW, &&L_SLLIW, &&L_SRLIW, &&L_SRAIW, &&L_ADDW, &&L_SUBW, &&L_SLLW, &&L_SRLW, &&L_SRAW, &&L_MULW, &&L_DIVW,
       &&L_DIVUW, &&L_REMW, &&L_REMUW,
+      &&L_CZERO_EQZ, &&L_CZERO_NEZ,
+      &&L_SH1ADD, &&L_SH2ADD, &&L_SH3ADD, &&L_ADD_UW, &&L_SH1ADD_UW, &&L_SH2ADD_UW, &&L_SH3ADD_UW, &&L_SLLI_UW,
+      &&L_SEXT_B, &&L_SEXT_H, &&L_ZEXT_H, &&L_ANDN, &&L_ORN, &&L_XNOR, &&L_MIN, &&L_MINU, &&L_MAX, &&L_MAXU,
+      &&L_ROL, &&L_ROR, &&L_RORI, &&L_ROLW, &&L_RORW, &&L_RORIW, &&L_CLZ, &&L_CTZ, &&L_CPOP, &&L_REV8,
+      &&L_BSET, &&L_BCLR, &&L_BINV, &&L_BEXT, &&L_BSETI, &&L_BCLRI, &&L_BINVI, &&L_BEXTI,
 #define X(a, b) &&L_F_##a##_##b,
       FUSE_LIST_NC(X) FUSE_LIST_C(X)
 #undef X
@@ -2021,6 +2085,44 @@ L_EXIT:
 #define B_DIVUW x[op->rd] = w_divu((uint32_t)x[op->rs1], (uint32_t)x[op->rs2]);
 #define B_REMW x[op->rd] = w_rem((int32_t)(uint32_t)x[op->rs1], (int32_t)(uint32_t)x[op->rs2]);
 #define B_REMUW x[op->rd] = w_remu((uint32_t)x[op->rs1], (uint32_t)x[op->rs2]);
+#define B_CZERO_EQZ x[op->rd] = (x[op->rs2] == 0) ? 0 : x[op->rs1];
+#define B_CZERO_NEZ x[op->rd] = (x[op->rs2] != 0) ? 0 : x[op->rs1];
+#define B_SH1ADD x[op->rd] = x[op->rs2] + (x[op->rs1] << 1);
+#define B_SH2ADD x[op->rd] = x[op->rs2] + (x[op->rs1] << 2);
+#define B_SH3ADD x[op->rd] = x[op->rs2] + (x[op->rs1] << 3);
+#define B_ADD_UW x[op->rd] = static_cast<xlen_t>((uint32_t)x[op->rs1]) + x[op->rs2];
+#define B_SH1ADD_UW x[op->rd] = x[op->rs2] + (static_cast<xlen_t>((uint32_t)x[op->rs1]) << 1);
+#define B_SH2ADD_UW x[op->rd] = x[op->rs2] + (static_cast<xlen_t>((uint32_t)x[op->rs1]) << 2);
+#define B_SH3ADD_UW x[op->rd] = x[op->rs2] + (static_cast<xlen_t>((uint32_t)x[op->rs1]) << 3);
+#define B_SLLI_UW x[op->rd] = static_cast<xlen_t>((uint32_t)x[op->rs1]) << op->imm;
+#define B_SEXT_B x[op->rd] = (xlen_t)(sxlen_t)(int8_t)(x[op->rs1] & 0xFF);
+#define B_SEXT_H x[op->rd] = (xlen_t)(sxlen_t)(int16_t)(x[op->rs1] & 0xFFFF);
+#define B_ZEXT_H x[op->rd] = x[op->rs1] & 0xFFFFu;
+#define B_ANDN x[op->rd] = x[op->rs1] & (~x[op->rs2]);
+#define B_ORN x[op->rd] = x[op->rs1] | (~x[op->rs2]);
+#define B_XNOR x[op->rd] = ~(x[op->rs1] ^ x[op->rs2]);
+#define B_MIN x[op->rd] = ((sxlen_t)x[op->rs1] < (sxlen_t)x[op->rs2]) ? x[op->rs1] : x[op->rs2];
+#define B_MINU x[op->rd] = (x[op->rs1] < x[op->rs2]) ? x[op->rs1] : x[op->rs2];
+#define B_MAX x[op->rd] = ((sxlen_t)x[op->rs1] > (sxlen_t)x[op->rs2]) ? x[op->rs1] : x[op->rs2];
+#define B_MAXU x[op->rd] = (x[op->rs1] > x[op->rs2]) ? x[op->rs1] : x[op->rs2];
+#define B_ROL x[op->rd] = xlen_rol(x[op->rs1], x[op->rs2] & kShamtMask);
+#define B_ROR x[op->rd] = xlen_ror(x[op->rs1], x[op->rs2] & kShamtMask);
+#define B_RORI x[op->rd] = xlen_ror(x[op->rs1], op->imm);
+#define B_ROLW x[op->rd] = sext32(w_rol((uint32_t)x[op->rs1], (uint32_t)x[op->rs2] & 31));
+#define B_RORW x[op->rd] = sext32(w_ror((uint32_t)x[op->rs1], (uint32_t)x[op->rs2] & 31));
+#define B_RORIW x[op->rd] = sext32(w_ror((uint32_t)x[op->rs1], op->imm));
+#define B_CLZ x[op->rd] = xlen_clz(x[op->rs1]);
+#define B_CTZ x[op->rd] = xlen_ctz(x[op->rs1]);
+#define B_CPOP x[op->rd] = xlen_cpop(x[op->rs1]);
+#define B_REV8 x[op->rd] = xlen_rev8(x[op->rs1]);
+#define B_BSET x[op->rd] = x[op->rs1] | (xlen_t(1) << (x[op->rs2] & kShamtMask));
+#define B_BCLR x[op->rd] = x[op->rs1] & ~(xlen_t(1) << (x[op->rs2] & kShamtMask));
+#define B_BINV x[op->rd] = x[op->rs1] ^ (xlen_t(1) << (x[op->rs2] & kShamtMask));
+#define B_BEXT x[op->rd] = (x[op->rs1] >> (x[op->rs2] & kShamtMask)) & 1;
+#define B_BSETI x[op->rd] = x[op->rs1] | (xlen_t(1) << op->imm);
+#define B_BCLRI x[op->rd] = x[op->rs1] & ~(xlen_t(1) << op->imm);
+#define B_BINVI x[op->rd] = x[op->rs1] ^ (xlen_t(1) << op->imm);
+#define B_BEXTI x[op->rd] = (x[op->rs1] >> op->imm) & 1;
 
 // CSR instruction: run the general implementation for it (same code RISCV() would call), then continue in the fast path
 // only if nothing the fast path assumes has changed.
@@ -2075,6 +2177,11 @@ H(ADDIW) H(SLLIW) H(SRLIW) H(SRAIW) H(ADDW) H(SUBW) H(SLLW) H(SRLW) H(SRAW) H(MU
 H(ADDI) H(SLTI) H(SLTIU) H(XORI) H(ORI) H(ANDI) H(SLLI) H(SRLI) H(SRAI)
 H(ADD) H(SUB) H(SLL) H(SLT) H(SLTU) H(XOR) H(SRL) H(SRA) H(OR) H(AND)
 H(MUL) H(MULH) H(MULHSU) H(MULHU) H(DIV) H(DIVU) H(REM) H(REMU)
+H(CZERO_EQZ) H(CZERO_NEZ)
+H(SH1ADD) H(SH2ADD) H(SH3ADD) H(ADD_UW) H(SH1ADD_UW) H(SH2ADD_UW) H(SH3ADD_UW) H(SLLI_UW)
+H(SEXT_B) H(SEXT_H) H(ZEXT_H) H(ANDN) H(ORN) H(XNOR) H(MIN) H(MINU) H(MAX) H(MAXU)
+H(ROL) H(ROR) H(RORI) H(ROLW) H(RORW) H(RORIW) H(CLZ) H(CTZ) H(CPOP) H(REV8)
+H(BSET) H(BCLR) H(BINV) H(BEXT) H(BSETI) H(BCLRI) H(BINVI) H(BEXTI)
 #undef H
 #undef HC
 
