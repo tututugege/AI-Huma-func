@@ -122,6 +122,9 @@ class SpikeRef;
 #ifndef MSTATUS_TVM
 #define MSTATUS_TVM (1 << 20)
 #endif
+#ifndef MSTATUS_TW
+#define MSTATUS_TW (1 << 21)
+#endif
 #ifndef MSTATUS_TSR
 #define MSTATUS_TSR (1 << 22)
 #endif

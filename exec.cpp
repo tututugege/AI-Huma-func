@@ -2284,7 +2284,7 @@ void Ref_cpu::exec(const SimConfig &config) {
   // Initialize Spike Reference Simulator if enabled
 #ifdef ENABLE_SPIKE
   if (config.difftest) {
-    spike_ref = std::make_unique<SpikeRef>((FP ? (RVC ? "rv64imafdcb_zbc_zbkb_zbkx_zicond" : "rv64imafdb_zbc_zbkb_zbkx_zicond") : (RVC ? "rv64imacb_zbc_zbkb_zbkx_zicond" : "rv64imab_zbc_zbkb_zbkx_zicond")), 0x80000000, 0x80000000,
+    spike_ref = std::make_unique<SpikeRef>((FP ? (RVC ? "rv64imafdcb_zbc_zbkb_zicond" : "rv64imafdb_zbc_zbkb_zicond") : (RVC ? "rv64imacb_zbc_zbkb_zicond" : "rv64imab_zbc_zbkb_zicond")), 0x80000000, 0x80000000,
                                            config.image_file.c_str());
   }
 #else
@@ -3314,6 +3314,15 @@ void Ref_cpu::RV32CSR() {
     const bool is_sfence_vma =
         BITS(Instruction, 31, 25) == 0b0001001 && rd == 0;
     if (Instruction == INST_WFI) {
+      // Priv Spec §3.3.3 / Spike wfi.h: WFI is illegal in U-mode (with S-mode present)
+      // and in S-mode when mstatus.TW=1.
+      if (privilege == RISCV_MODE_U ||
+          (privilege == RISCV_MODE_S &&
+           (state.csr[csr_mstatus] & MSTATUS_TW) != 0)) {
+        illegal_exception = true;
+        exception(inst_tval());
+        return;
+      }
       state.pc = next_pc;
       return;
     }
@@ -3387,6 +3396,8 @@ void Ref_cpu::RV32CSR() {
       csr_addr != number_stval && csr_addr != number_sstatus &&
       csr_addr != number_sie && csr_addr != number_sip &&
       csr_addr != number_satp && csr_addr != number_mhartid &&
+      csr_addr != number_mvendorid && csr_addr != number_marchid &&
+      csr_addr != number_mimpid && csr_addr != number_mconfigptr &&
       csr_addr != number_misa) {
     illegal_exception = true;
 #ifdef ENABLE_SPIKE
@@ -3408,6 +3419,23 @@ void Ref_cpu::RV32CSR() {
       }
       illegal_exception = true;
       exception(inst_tval());
+      return;
+    }
+
+    if (csr_addr == number_mvendorid || csr_addr == number_marchid ||
+        csr_addr == number_mimpid || csr_addr == number_mconfigptr) {
+      // Mandatory M-mode read-only Machine Info CSRs (hardwired 0).
+      // Privilege (<M) and write (we) checks above already trapped illegal_inst.
+      if (re) {
+        state.gpr[rd] = 0;
+      }
+#ifdef ENABLE_SPIKE
+      // Spike reports marchid = 5 (Spike's RISC-V arch ID); AI-Huma reports 0.
+      if (csr_addr == number_marchid) {
+        force_sync = true;
+      }
+#endif
+      state.pc = next_pc;
       return;
     }
 
