@@ -2702,6 +2702,11 @@ void Ref_cpu::exception(xlen_t trap_val) {
               state.csr[csr_mie], state.csr[csr_mideleg], (unsigned long long)g_ref_timer_cmp,
               (unsigned long long)ref_timer_now(sim_time));
   }
+  // R-7 alignment: any synchronous exception or asynchronous interrupt clears the LR/SC reservation
+  // (xRET does NOT clear it, preserving ckpt2stub.py's lr.w + mret restore sequence).
+  if (MTrap || STrap) {
+    state.reserve_valid = false;
+  }
   if (MTrap) {
     state.csr[csr_mepc] = state.pc;
     xlen_t cause = 0;
@@ -4501,7 +4506,8 @@ bool Ref_cpu::va2pa_walk(uint32_t &p_addr, xlen_t v_addr, uint32_t type) {
       return false;
     }
     if (!(pte & PTE_R) && !(pte & PTE_X)) {  // pointer to the next level
-      if (level == 0) {
+      // Sv39: non-leaf PTEs must have D/A/U cleared (reserved for future use).
+      if (level == 0 || (pte & (PTE_D | PTE_A | PTE_U))) {
         return false;
       }
       table = ((pte >> 10) & 0xFFFFFFFFFFFull) << 12;
