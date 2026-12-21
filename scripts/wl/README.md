@@ -1,8 +1,8 @@
-# 非 SPEC 工作负载流水线（rv32imab）
+# 非 SPEC 工作负载流水线（归档：rv32imab）
+
+> **归档说明**：本目录下的脚本仅用于早期 **`rv32imab`**（`XLEN=32`、`linux_rv32`，对应分支 `rv32-legacy`）。`main` 现已统一为 **`rv64gc`**（`trace-model` 在 `XLEN!=64` 时编译报错）。
 
 给 GAPBS、PolyBench/C、Ligra、Olden 等负载做 Linux 镜像、BBV、SimPoint 和检查点，流程和 SPEC 流水线（[../spec/README.md](../spec/README.md)）相同，数据目录布局也相同，所以 trace-model 的 `scripts/pf/run_point.sh` 设 `SPEC=$WLDATA` 就能直接跑这些负载。EXP-022（sdip / Breadcrumbs 预取器）的 GAP / PolyBench 数据用的就是它。
-
-**只支持 rv32imab**：二进制、Linux 内核都是 rv32 版，默认数据目录名里也带 `rv32imab`。rv64 的负载流程还没有做。
 
 ## 依赖
 

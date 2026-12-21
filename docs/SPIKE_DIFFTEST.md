@@ -18,12 +18,12 @@ REF_UNBUF=1 REF_MAX_INSTS=<n> ~/rv64spec/fm_spike64/a.out --image <image.bin> --
 
 ## 2. Spike 配置与已知平台差异
 
-- Spike ISA：`rv64imafdc_zba_zbb_zbc_zbkb_zbkx_zbs`（Sv39，特权级 MSU，**无 PMP**）。
+- Spike ISA（`exec.cpp`）：`rv64imafdcb_zbc_zbkb_zbkx_zicond`（Sv39，特权级 MSU，**无 PMP**）。
 - 对不在 `function-model` 白名单里的 CSR，模型陷入非法指令，同步给 Spike（`force_sync`）；MMIO 与平台中断同样由模型主导并同步给 Spike。
 - **2 个已知平台差异测试**：`timer-interrupt-mask`（`mip.MTIP`）与 `software-interrupt-vectored`（`mip.MSIP`），因 Spike 无本平台 CLINT 定时器/软件中断源，读 `mip` 为 0，以 `function-model` 为准。
 
 ## 3. 已验证范围（rv64gc）
 
-- **定向 ISA / Sv39 / F/D / RVC**：`tests/rv64/run.sh`（`gen_isa.py`、`gen_sv39.py`、`gen_fp.py`、`gen_fp_trap.py`、`fp-kernels.c`）+ 官方 `riscv-tests` `rv64uf/ud/uc` 逐条与 Spike 一致；
+- **定向 ISA / Sv39 / F/D / RVC**：`tests/rv64/run.sh`、`tests/rv64/rvc.sh`、`tests/rv64/riscv-tests-fp.sh`、`tests/rv64/riscv-tests-uc.sh`（`gen_isa.py`、`gen_sv39.py`、`gen_fp.py`、`gen_fp_trap.py`、`gen_rvc.py`、`fp-kernels.c` + 官方 `riscv-tests` `rv64uf/ud/uc`）逐条与 Spike 一致；
 - **Linux 启动**：rv64gc Linux 5.15（OpenSBI + 内核 + rootfs）从复位启动到 `rv64 login:` 全程逐条与 Spike 一致；
 - **随机 Fuzzer**：`rtl/tools/fuzz/fuzz_run.py --spike-fm` 500 个随机 seed（全部 5 种 Profile）500/500 PASS。

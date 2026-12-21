@@ -38,7 +38,7 @@ identical. A checkpoint at the first instruction of OpenSBI's `_trap_handler` di
 
 ## rv64gc（现行默认）
 
-- **检查点格式版本**：当前 rv64gc（含 F/D `fpr` 与 `fcsr`）为 **版本 5**（早期 rv64 无 FP 为版本 4，rv32 为版本 3，不能互读）。
-- `ckpt2stub.py` 展开 64 位常量（`lui/addiw/slli/addi`），并在版本 5 中同步恢复浮点寄存器与 `fcsr`，`mstatus` 去掉只读 UXL/SXL 位。
+- **检查点格式版本**：当前 `main` 默认 **`rv64gc`**（`XLEN=64 FP=1 RVC=1`，含 F/D `fpr` 与 `fcsr`）为 **版本 5**（早期 `rv64` 无 FP 为版本 4，`rv32` 版本 2/3 仅在 `rv32-legacy` 分支支持，不能互读）。
+- `ckpt2stub.py` 展开 64 位常量（`lui/addiw/slli/addi`），并在版本 5 中同步恢复浮点寄存器（`fmv.d.x`）与 `fcsr`，`mstatus` 去掉只读 UXL/SXL 位；`lr.w` 与 `lr.d` 在本模型共享同一 reservation 粒度。
 - BBV：`global_pc_to_id` 键为 64 位 `xlen_t`；快速路径与 `REF_NO_FAST=1` 输出逐字节相同。
 - 验证（`frontdoor_check.sh`）：rv64 Linux 的 U/S/M 态检查点前门与后门恢复状态摘要逐个相同。

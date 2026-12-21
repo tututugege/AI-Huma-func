@@ -3,10 +3,10 @@
 > 在 AI-Huma 项目里，这个仓库是**架构行为的标准**：trace-model 由它提供执行“事实”，RTL 每提交一条指令都与它逐条对比；它也负责 SPEC 的 BBV / SimPoint / 检查点生成（`scripts/spec/`）。项目总览见总仓库 `README.md` 和 `docs/GUIDE.md`。
 
 轻量、高性能的 RISC-V 全系统功能模拟器（M/S/U 三个特权级，Linux 可启动）。寄存器宽度由 `XLEN` 编译开关决定。
-**main 上只维护 rv64（`XLEN=64`）。** rv32 的整套代码、测试、Linux 镜像脚本保留在分支 `rv32-legacy`（删除前的 main）。
+**main 上只维护 `rv64gc`（`XLEN=64`、`FP=1`、`RVC=1`）。** `rv32` 的整套代码、测试、Linux 镜像脚本保留在分支 `rv32-legacy`（删除前的 main）。
 
-- RV64IMA（含 `*W`、`lwu/ld/sd`、`amo*.d`、`lr/sc.d`）+ Zba/Zbb/Zbs/Zbc/Zbkb（合称 "B"），F/D（默认 `FP=1`），`RVC=1` 开 C
-- 地址翻译 Sv39；检查点格式版本 5（F/D）/ 4（`FP=0`）；Spike ISA `rv64imafdb_zbc_zbkb_zbkx`（`FP=0`：`rv64imab_…`）
+- RV64IMA（含 `*W`、`lwu/ld/sd`、`amo*.d`、`lr/sc.d`）+ Zba/Zbb/Zbs/Zbc/Zbkb/Zbkx（合称 "B" + `zbc`/`zbkb`/`zbkx`）+ `Zicond`（`czero.eqz`/`czero.nez`），F/D（默认 `FP=1`），`RVC=1` 开 C（注意 `Makefile` 中 `RVC` 默认仍为 `0`，`rv64gc` 构建须显式传 `RVC=1`）
+- 地址翻译 Sv39；检查点格式版本 5（F/D）/ 4（`FP=0`）；Spike ISA（`exec.cpp`）按开关为 `rv64imafdcb_zbc_zbkb_zbkx_zicond`（`FP=1,RVC=1`）、`rv64imafdb_zbc_zbkb_zbkx_zicond`（`FP=1,RVC=0`）、`rv64imacb_zbc_zbkb_zbkx_zicond`（`FP=0,RVC=1`）、`rv64imab_zbc_zbkb_zbkx_zicond`（`FP=0,RVC=0`）
 - Linux 5.15.170 + OpenSBI，启动到 `rv64 login:`
 
 `include/xlen.h` 仍定义 `xlen_t`，源码里还留有 `XLEN==32` 的零星条件分支（死代码，不再测试）；默认 `XLEN=64`，物理地址空间见下文，不支持 4 GiB 以上的物理地址。
@@ -25,20 +25,18 @@
 ### 1. 编译
 
 ```bash
-make -j4                    # rv64，不带 Spike，产物 a.out
-make no_spike -j4           # 同上，但产物叫 a.out.nospike（脚本和 linux/ 文档里用这个名字）
+make RVC=1 -j4              # rv64gc（推荐；Makefile 默认 XLEN=64 FP=1 RVC=0），产物 a.out
+make RVC=1 no_spike -j4     # 同上，但产物叫 a.out.nospike（脚本和 linux/ 文档里用这个名字）
 make FP=0 -j4               # 没有浮点的核（默认是 FP=1：F/D）
-make RVC=1 -j4              # 带 C 扩展（压缩指令，默认 RVC=0；见下文“C 扩展”）
-make librefcpu.a            # 给上层主模拟器链接的静态库（不依赖 Spike；XLEN 同样可选）
+make RVC=1 librefcpu.a      # 给上层主模拟器链接的静态库（不依赖 Spike；XLEN/FP/RVC 必须与调用方一致）
 make clean                  # 删除 a.out a.out.nospike librefcpu.a *.o *.d
 ```
 
 注意：
-- **`.o` 文件不区分 XLEN 和 FP**。在同一目录里切换 `XLEN` 或 `FP` 之前必须 `make clean`，否则目标文件会混链（头文件依赖不会感知命令行的 `-DXLEN` / `-DFP`）。
-- `make with_spike` 把 Spike 链进 `a.out`，需要 `SPIKE_SRC`（riscv-isa-sim 源码）和 `SPIKE_BUILD`（已构建好的目录），并且会和普通构建共用 `.o`。**推荐改用 `scripts/build_spike.sh`**，它在仓库外目录 `build-spike/` 构建，不污染普通构建：
+- **`.o` 文件不区分 `XLEN`、`FP` 和 `RVC`**。在同一目录里切换其中任一开关之前必须 `make clean`，否则目标文件会混链（头文件依赖不会感知命令行的 `-DXLEN` / `-DFP` / `-DRVC`）。
+- `make with_spike` 把 Spike 链进 `a.out`，需要 `SPIKE_SRC`（riscv-isa-sim 源码）和 `SPIKE_BUILD`（已构建好的目录），并且会和普通构建共用 `.o`。**推荐改用 `scripts/build_spike.sh`**，它在仓库外目录 `build-spike/` 构建，不污染普通构建（脚本默认 `XLEN=64 FP=1 RVC=0`，`rv64gc` 须显式传 `RVC=1`）：
   ```bash
-  SPIKE_SRC=<riscv-isa-sim 源码> SPIKE_BUILD=<其构建目录> bash scripts/build_spike.sh             # rv64，产物 build-spike/a.out
-  XLEN=64 FP=1 SPIKE_SRC=... SPIKE_BUILD=... OUT=build-spike64fp bash scripts/build_spike.sh       # rv64 + F/D
+  XLEN=64 FP=1 RVC=1 SPIKE_SRC=<riscv-isa-sim 源码> SPIKE_BUILD=<其构建目录> OUT=build-spike64 bash scripts/build_spike.sh
   ```
 - 不带 Spike 的二进制收到 `--diff` 只打印 warning 并关闭 difftest。
 - SoftFloat：`SPIKE=0` 时链接 `lib/softfloat/softfloat.a`（F/D 用到）；如果出现 ABI/行为不兼容，用 Berkeley SoftFloat 重新编译并替换该文件，头文件在 `lib/softfloat/include`。
@@ -58,13 +56,13 @@ standalone 的行为：
 
 ### 3. 启动 Linux
 
-镜像由 `linux/mkimage.sh` 生成，细节见 [linux/README.md](linux/README.md)。预先构建好的内核/OpenSBI/rootfs 目录：rv32 `~/work/llm4trace/linux_rv32`，rv64 `~/work/AI-Huma-data/linux_rv64`。
+镜像由 `linux/mkimage.sh` 生成，细节见 [linux/README.md](linux/README.md)。预先构建好的 rv64gc 内核/OpenSBI/rootfs 目录位于 `~/work/AI-Huma-data/linux_rv64gc`（无 C 的旧版 `linux_rv64` 仅作对照；`rv32` 已归档至 `rv32-legacy`）。
 
 ```bash
-# rv64
-make no_spike -j4
-KOFF=0x200000 DTS=ttg64.dts MEM=0x10000000 bash linux/mkimage.sh ~/work/AI-Huma-data/linux_rv64 /tmp/linux64.bin
-REF_UNBUF=1 ./a.out.nospike --image /tmp/linux64.bin         # 到 "rv64 login:"，约 1 秒（快速路径）
+# rv64gc（注意 linux/mkimage.sh 默认仍为 KOFF=0x400000/DTS=ttg.dts，rv64 须显式传入）
+make RVC=1 no_spike -j4
+KOFF=0x200000 DTS=ttg64gc.dts MEM=0x10000000 bash linux/mkimage.sh ~/work/AI-Huma-data/linux_rv64gc /tmp/linux64gc.bin
+REF_UNBUF=1 ./a.out.nospike --image /tmp/linux64gc.bin       # 到 "rv64 login:"，约 1–5 秒（快速路径）
 ```
 
 登录提示之后系统空转，不会自己退出；用 `REF_MAX_INSTS=<n>` 限制，到上限会打印 `Simulation Timeout`（对只想看到登录提示的运行这是正常结束方式）。
@@ -87,7 +85,7 @@ SPIKE_SRC=... SPIKE_BUILD=... bash tests/rv64/run.sh <工作目录>     # 需要
 
 同一个脚本在最后还会构建 `FP=1` 的 Spike 对拍版本，跑三个浮点测试（`FP_TESTS=0` 跳过）：`rv64-fp`（约 13 万行汇编、35 万条指令：F/D 每条指令 × 5 种舍入模式 × 特殊操作数，含 NaN-boxing、动态舍入、`fcsr` 访问、`flw/fld/fsw/fsd`）、`rv64-fp-trap`（`mstatus.FS` 为 Off 时的非法指令、保留的舍入模式/格式/编码、FS/SD 随浮点状态变化）和 `fp-kernels`（编译器生成的矩阵乘、Horner、牛顿迭代、整数和浮点互转）；每条指令之后由 Spike 逐条比对 x、f 寄存器和全部 CSR，三个全部一致。
 
-结果：rv64 共 54 个程序，52 个一致，剩下 2 个是已知的平台差异（`software-interrupt-vectored` 的 `mip.MSIP`、`timer-interrupt-mask` 的 `mip.MTIP`：这两个中断源在平台里，Spike 里没有）。rv32 的结果和已知差异同样见 `docs/SPIKE_DIFFTEST.md`。
+结果：rv64 共 54 个程序，52 个一致，剩下 2 个是已知的平台差异（`software-interrupt-vectored` 的 `mip.MSIP`、`timer-interrupt-mask` 的 `mip.MTIP`：这两个中断源在平台里，Spike 里没有）。详细验证范围见 [docs/SPIKE_DIFFTEST.md](docs/SPIKE_DIFFTEST.md)。
 
 ---
 
@@ -118,7 +116,7 @@ SPIKE_SRC=... SPIKE_BUILD=... bash tests/rv64/run.sh <工作目录>     # 需要
 | `REF_FORCE_REF_ONLY` | 非 0 时打开 `ref_only`（参考模型专用行为）。 |
 | `REF_NO_FAST` | 关闭基本块快速路径，走通用循环（用于对照验证）。 |
 | `REF_STATE_DIGEST`、`REF_STATE_DIGEST_BLOCK`、`REF_STATE_DIGEST_FULL`、`REF_DIGEST_LIST` | 状态摘要，用于比较快速路径与通用路径、前门与后门恢复（`tools/frontdoor_check.sh`）。 |
-| `REF_PC_EVERY`、`REF_PC_RING`、`REF_TRAP_TRACE`、`REF_TRAP_EVERY`、`REF_UART_TRACE`、`REF_STOP_AT_SHELL`、`REF_FAST_STATS` 等 | 调试开关，见 `exec.cpp`。 |
+| `REF_PC_EVERY`、`REF_PC_RING`、`REF_TRAP_TRACE`、`REF_TRAP_EVERY`、`REF_UART_TRACE`、`REF_OCSDC_PROBE_TRACE`、`REF_INIT_PRINT_TRACE`、`REF_STOP_AT_SHELL`、`REF_FAST_STATS` | 调试开关，见 `exec.cpp`。 |
 
 ---
 
@@ -208,24 +206,24 @@ SPIKE_SRC=... SPIKE_BUILD=... bash tests/rv64/run.sh <工作目录>     # 需要
 | `linux/` | 设备树、rv64 内核配置片段、`mkimage.sh`（拼 Linux 镜像） |
 | `tools/` | `ckpt2stub.py`（检查点转前门恢复程序）、`frontdoor_check.sh` |
 | `tests/rv64/` | rv64 对拍用的定向测试生成器和 `run.sh` |
-| `scripts/` | `build_spike.sh`、`run_bbv.sh`、`run_ckpt.sh`；`scripts/spec/` 是现行的 SPECint2006 检查点流水线 |
+| `scripts/` | `build_spike.sh`、`run_bbv.sh`、`run_ckpt.sh`；`scripts/spec/` 与 `scripts/wl/` 为早期 rv32imab 检查点流水线（归档参考，现行 rv64gc 535 点库位于集群共享存储） |
 | `SimPoint/simpoint` | SimPoint 3.2 的 x86 Linux 二进制（Mac 上要自己编译，见 `scripts/spec/README.md`） |
 | `docs/` | 下面列出的文档 |
 | `build-spike/` | `scripts/build_spike.sh` 的默认输出（不进 git） |
 
 ---
 
-## C 扩展（`RVC=1`，2026-11-13，分支 `exp/rvc`）
+## C 扩展（`RVC=1`）
 
-编译开关 `RVC=1`（`XLEN=32` 和 `64` 都支持，和 F/D 可以同时开；默认 0，`RVC=0` 的行为与之前完全一致）。
+`Makefile` 中 `RVC` 默认仍为 `0`；`main` 目标配置 **`rv64gc`** 须显式传入 `RVC=1`（与 F/D 同时开启）。
 
 - 取指单位是半字：`pc` 只要求 2 字节对齐，一条 32 位指令可以从任意半字开始，第二个半字可以在下一个 cache line 或下一页（独立翻译，缺页时 `mtval` = `pc+2`）。
 - 16 位指令在取指时展开成等价的 32 位指令（`include/rvc.h`，一个纯函数），后面的执行代码不变；`ilen`（2 或 4，`RefCpuStepInfo.inst_len` 给上层；`instruction` 是展开后的 32 位）用于 `pc+ilen`、`jal/jalr` 的链接值、`ecall`/`ebreak` 之后的 pc。非法或保留的 16 位编码产生非法指令异常，`mtval` 是 16 位原编码（`inst_raw`）。
 - `misa.C` 置位；`jalr` 目标只清第 0 位；`mepc`/`sepc` 只清第 0 位；`medeleg` 第 0 位（取指地址未对齐）只读 0。
 - 快速路径（基本块缓存）也支持压缩指令：每条指令记字节偏移和长度，压缩指令展开后按 32 位指令解码；块遇到跨页的 32 位指令、48 位编码或非法编码就停下交给 `RISCV()`。带 C 的 Linux 启动实测快速路径约 300 MIPS（15 亿条指令 4.6 s），只走 `RISCV()` 单步约 50 MIPS。快速路径与单步路径的状态摘要（`REF_STATE_DIGEST_BLOCK` / `REF_NO_FAST`，含 CSR）在 Linux 前 1 亿条指令和 58 个测试程序上逐块一致。
 - 不支持：48 位及更长的指令编码（当作非法指令）、`misa` 的 C 位不可写（不能关掉）、Zc*（Zcb/Zcmp 等）。
-- Spike 对拍的 ISA 串加 `c`（`rv64imafdcb_…`）；`scripts/build_spike.sh` 认 `RVC=1`。
-- 测试 `tests/rv64/rvc.sh <工作目录>`（`XLEN=32|64`）：`tests/rv64/gen_rvc.py` 生成的定向测试（全部 16 位编码里非访存、非跳转的在随机寄存器值上执行；全部访存编码，含 FS 开 / 关的浮点；`c.j` / `c.jal` / `c.beqz` / `c.bnez` 前后向多种偏移、`c.jr` / `c.jalr` 每个寄存器；32 位指令跨 cache line / 跨页；Sv39 下第二个半字缺页），trace-model 的 cpu-tests 带 C 编译，官方 `riscv-tests` 的 `rv<XLEN>uc`，每条指令与 Spike 比较。cpu-tests 里有已知的 5 个不通过项：都是测试源码假定 4 字节指令（中断向量表的 4 字节槽位、`trap-precise-store` 用 `+8` 跳过 `ecall; sw`），以及不带 C 时也有的两个平台差异。
+- Spike 对拍的 ISA 串加 `c`（`rv64imafdcb_zbc_zbkb_zbkx_zicond`）；`scripts/build_spike.sh` 认 `RVC=1`。
+- 测试 `tests/rv64/rvc.sh <工作目录>`（及 `tests/rv64/riscv-tests-uc.sh`）：`tests/rv64/gen_rvc.py` 生成的定向测试（全部 16 位编码里非访存、非跳转的在随机寄存器值上执行；全部访存编码，含 FS 开 / 关的浮点；`c.j` / `c.jal` / `c.beqz` / `c.bnez` 前后向多种偏移、`c.jr` / `c.jalr` 每个寄存器；32 位指令跨 cache line / 跨页；Sv39 下第二个半字缺页），trace-model 的 cpu-tests 带 C 编译，官方 `riscv-tests` 的 `rv64uc`，每条指令与 Spike 比较。cpu-tests 里有已知的 5 个不通过项：都是测试源码假定 4 字节指令（中断向量表的 4 字节槽位、`trap-precise-store` 用 `+8` 跳过 `ecall; sw`），以及不带 C 时也有的两个平台差异。
 - Linux：`linux/ttg64gc.dts`（`riscv,isa = "rv64imafdc"`）；内核和 OpenSBI 带 C 编译（`CONFIG_RISCV_ISA_C=y`、`PLATFORM_RISCV_ISA=rv64imafdc_zicsr_zifencei`），用户态仍是 `rv64g`（不带 C）；镜像 `~/work/AI-Huma-data/linux_rv64gc/`。
 
 ---

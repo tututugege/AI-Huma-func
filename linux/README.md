@@ -1,21 +1,23 @@
 # Booting Linux on the function model
 
-The standalone simulator (`a.out.nospike`, built with `make no_spike`; rv64: `make XLEN=64 no_spike` in a clean tree) boots a
+> **`main` only maintains `rv64gc`** (`ttg64.dts`, `ttg64g.dts`, `ttg64gc.dts`, `rv64_min.fragment`). The `rv32` devicetrees (`ttg.dts`, `ttg_c.dts`) and images live only on `rv32-legacy`. Note that `mkimage.sh` still defaults to `KOFF=0x400000` and `DTS=ttg.dts`, so **rv64 builds must explicitly pass `KOFF=0x200000 DTS=ttg64gc.dts` (or `ttg64.dts` / `ttg64g.dts`)**.
+
+The standalone simulator (`a.out.nospike`, built with `make RVC=1 no_spike`; `Makefile` defaults are `XLEN=64 FP=1 RVC=0`) boots a
 flat DDR image: the boot stub at 0x0 jumps to 0x80000000 with `a1 = 0x83e00000`.
 
-- `ttg.dts` (rv32) / `ttg64.dts` (rv64, `mmu-type = riscv,sv39`): devicetree for this platform (256 MiB RAM at 0x80000000,
+- `ttg64.dts` / `ttg64g.dts` / `ttg64gc.dts` (`mmu-type = riscv,sv39`): devicetree for this platform (256 MiB RAM at 0x80000000,
   ns16550a UART at 0x10000000, polled; an ACLINT mtimer at 0x1fd0e000 with mtime at +0 and mtimecmp at +8; no PLIC; timebase 132 MHz).
 - `rv64_min.fragment`: kernel config fragment for the rv64 build (see below).
 - `mkimage.sh <dir> <out.bin> [rootfs.cpio]`: builds the image from `fw_jump.bin`, `Image` and the initramfs of a
-  linux_rv32 / linux_rv64 directory: OpenSBI at 0x80000000, kernel at 0x80000000 + `KOFF` (default 0x400000; rv64:
-  `KOFF=0x200000`), devicetree at 0x82200000 and 0x83e00000, initramfs at 0x84400000. `DTS=ttg64.dts` selects the rv64
-  devicetree (default `ttg.dts`). `MEM=0x30000000` sets a larger RAM for big initramfs images (the SPEC ref images use
+  `linux_rv64*` directory: OpenSBI at 0x80000000, kernel at 0x80000000 + `KOFF` (script default `0x400000`; rv64:
+  `KOFF=0x200000`), devicetree at 0x82200000 and 0x83e00000, initramfs at 0x84400000. `DTS=ttg64gc.dts` selects the rv64gc
+  devicetree (script default `ttg.dts`, absent on `main`). `MEM=0x30000000` sets a larger RAM for big initramfs images (the SPEC ref images use
   `MEM=0x70000000`).
 
 ```bash
-make no_spike
-MEM=0x10000000 bash linux/mkimage.sh ~/work/llm4trace/linux_rv32 /tmp/linux.bin
-REF_UNBUF=1 ./a.out.nospike --image /tmp/linux.bin     # boots to "rv32 login:" in about 0.12 G instructions
+make RVC=1 no_spike -j4
+KOFF=0x200000 DTS=ttg64gc.dts MEM=0x10000000 bash linux/mkimage.sh ~/work/AI-Huma-data/linux_rv64gc /tmp/linux64gc.bin
+REF_UNBUF=1 REF_MAX_INSTS=1500000000 ./a.out.nospike --image /tmp/linux64gc.bin
 ```
 
 Notes
@@ -71,7 +73,7 @@ REF_UNBUF=1 REF_MAX_INSTS=1500000000 ./a.out.nospike --image /tmp/linux64gc.bin 
 ```
 Spike lockstep (`--diff` with the `RVC=1` Spike build) over the first 250 M instructions, through `rv64 login:`: 0 mismatches.
 
-## rv32 with C (kernel + OpenSBI, 2026-11-13)
+## rv32 with C (archived on `rv32-legacy`, 2026-11-13)
 
 Same `~/br13` tree with only the kernel and OpenSBI rebuilt for C: kernel config `~/rv32c_kernel.config` = `rv32_kernel.config` with `CONFIG_RISCV_ISA_C=y`,
 `PLATFORM_RISCV_ISA=rv32imac_zicsr_zifencei`; `make linux-dirclean opensbi-dirclean && make HOSTCC=gcc-13 HOSTCXX=g++-13`. `ttg_c.dts` = `ttg.dts` with

@@ -49,9 +49,9 @@ SimPoint 的目标是：
 
 | | 现行流程（2026-11-04 起） | 上游原流程 |
 |---|---|---|
-| 入口 | `scripts/spec/`，说明见 [scripts/spec/README.md](../scripts/spec/README.md) | `scripts/run_bbv.sh`、`scripts/run_ckpt.sh`（下面第 3.1–7 节） |
+| 入口 | 现行集群库为 **rv64gc**（`$CLUSTER_DATA_DIR/spec06_rv64gc/`，535 点 / 标准 386 点 `jobs95.txt`，格式版本 5）；早期 `scripts/spec/`（[scripts/spec/README.md](../scripts/spec/README.md)）为 rv32imab 归档脚本 | `scripts/run_bbv.sh`、`scripts/run_ckpt.sh`（下面第 3.1–7 节） |
 | 运行方式 | Linux 镜像（OpenSBI + 内核 + initramfs），SPEC **ref** 输入，输出与 SPEC 参考比对 | 裸机镜像 `mem/<bench>.bin` |
-| ISA | 现行集群库为 **rv64gcb**（`$CLUSTER_DATA_DIR/spec06_rv64gc/`，535 点 / 标准 386 点 `jobs95.txt`，格式版本 5）；早期 `scripts/spec/` 脚本为 rv32imab 归档 | 视镜像而定（模拟器要用对应的 `XLEN` 构建） |
+| ISA | **rv64gc**（格式版本 5；早期 `scripts/spec/` 脚本为 rv32imab 归档） | 视镜像而定（模拟器要用对应的 `XLEN` 构建；`main` 仅维护 `rv64gc`） |
 | SimPoint 参数 | `-maxK 100 -seedproj 0721 -seedkm 11037 -numInitSeeds 5 -iters 100 -fixedLength on`，区间 1000 万条 | `-maxK 30 ... -iters 1000` |
 | 数据位置 | 集群 `$CLUSTER_DATA_DIR/spec06_rv64gc/`（共享存储） | 仓库内 `bbv_log/`、`ckpts/` |
 | 使用者 | trace-model `scripts/spec/replay.sh quick|full` | — |
@@ -75,7 +75,7 @@ trace-model 和 rtl 的 SPEC 数字都来自现行流程；下面保留上游流
 ### 4.1 编译模拟器
 
 ```bash
-make -j4                  # rv32；rv64 镜像用 make clean && make XLEN=64
+make RVC=1 -j4            # main 仅维护 rv64gc（Makefile 默认 XLEN=64 FP=1 RVC=0）
 ```
 
 生成可执行文件：`./a.out`

@@ -14,7 +14,7 @@
 ### 1.1 standalone Spike Difftest
 - 入口：`main.cpp`
 - 运行方式：`build-spike/a.out --image your_image.bin --diff`
-- 依赖：需要 Spike 构建（`SPIKE=1`，推荐用 `scripts/build_spike.sh`）；rv32 与 rv64（`XLEN=64`）都支持，Spike 的 ISA 分别是 `rv32imafdb_zbc_zbkb_zbkx` 和 `rv64imafdb_zbc_zbkb_zbkx`（`FP=0` 时没有 `f d`）
+- 依赖：需要 Spike 构建（`SPIKE=1`，推荐用 `scripts/build_spike.sh`）；`main` 只维护 `rv64gc`（`XLEN=64 FP=1 RVC=1`），Spike 的 ISA（`exec.cpp`）为 `rv64imafdcb_zbc_zbkb_zbkx_zicond`（`RVC=0` 时去掉 `c`，`FP=0` 时去掉 `fd`）
 - 详细的构建、结果、已知差异：[SPIKE_DIFFTEST.md](SPIKE_DIFFTEST.md)
 - 作用：让 `function-model` 自己作为 DUT，与 Spike 逐条比对
 - 仅 `--mode normal` 可用；`--diff` 走通用执行循环，不经过基本块快速路径
@@ -45,11 +45,11 @@ Spike 普通 step 前会清除自身的异步 `MTIP/MEIP/SEIP` pending，CSR 比
 
 ### 2.3 构建与运行
 ```bash
-# 带 Spike 的 standalone 可执行文件，在仓库外目录 build-spike/ 构建（rv64：XLEN=64 前缀）
-SPIKE_SRC=<riscv-isa-sim 源码> SPIKE_BUILD=<其构建目录> bash scripts/build_spike.sh
+# 带 Spike 的 standalone 可执行文件，在仓库外目录 build-spike64/ 构建（Makefile/脚本默认 RVC=0，rv64gc 须显式传 RVC=1）
+XLEN=64 FP=1 RVC=1 SPIKE_SRC=<riscv-isa-sim 源码> SPIKE_BUILD=<其构建目录> OUT=build-spike64 bash scripts/build_spike.sh
 
 # 启用 standalone Spike difftest
-REF_UNBUF=1 REF_MAX_INSTS=<n> build-spike/a.out --image your_image.bin --diff
+REF_UNBUF=1 REF_MAX_INSTS=<n> build-spike64/a.out --image your_image.bin --diff
 ```
 
 `make with_spike` 也能生成带 Spike 的 `a.out`（同样要设 `SPIKE_SRC`/`SPIKE_BUILD`），但会和普通构建共用 `.o`，不推荐。
@@ -72,13 +72,13 @@ REF_UNBUF=1 REF_MAX_INSTS=<n> build-spike/a.out --image your_image.bin --diff
 - API 头文件：`include/api/refcpu_api.h`
 - 静态库：`librefcpu.a`
 
-构建方式（在 function-model 目录里；在总仓库里是 `make -C function-model librefcpu.a`，rv64 加 `XLEN=64`）：
+构建方式（在 function-model 目录里；`Makefile` 默认 `XLEN=64 FP=1 RVC=0`，`rv64gc` 须传 `RVC=1`）：
 ```bash
-make librefcpu.a
+make RVC=1 librefcpu.a
 ```
 
 ### 3.3 常用接口
-- 寄存器类型 `refcpu_xlen_t` 随 `XLEN` 变（rv32 为 32 位，rv64 为 64 位），库和调用方必须用同一个 `XLEN` 编译
+- 寄存器类型 `refcpu_xlen_t` 随 `XLEN` 变（`main` 为 64 位），库和调用方必须用同一个 `XLEN`、`FP`、`RVC` 编译
 - `refcpu_init(reset_pc, ram_size_bytes)`: 创建上下文并分配 RAM
 - `refcpu_destroy(ctx)`: 销毁上下文
 - `refcpu_step(ctx, steps)`: 执行若干条指令
@@ -94,7 +94,7 @@ make librefcpu.a
 
 无论是 standalone 还是静态库，底层都使用同一个 `Ref_cpu`，因此以下行为一致：
 
-- rv32 与 rv64 的物理地址空间相同
+- `rv64` 物理地址空间限制在 32 位（`rv32-legacy` 相同）
 - SDRAM 窗口为 `0x40000000 .. 0x4fffffff`（256 MiB）
 - DDR 窗口为 `0x80000000 .. 0xffffffff`（2 GiB）
 - Boot/UART/XPS INTC/Timer/OCSDC 使用离散 `io_words` 存储
@@ -162,14 +162,14 @@ make -C function-model clean                # 清理
 
 如果要对 Spike：
 ```bash
-build-spike/a.out --image your_image.bin --diff
+build-spike64/a.out --image your_image.bin --diff
 ```
 
 ### 7.2 作为主模拟器参考模型
-优先使用静态库：
+优先使用静态库（`trace-model/Makefile` 会按固定 `FM_REV` 自动归档构建 `librefcpu.a`）：
 ```bash
-make -C function-model librefcpu.a
-make -j4
+make -C function-model RVC=1 librefcpu.a
+make -C trace-model -j4
 ```
 
 这样主模拟器只维护一套参考模型代码路径，不再维护单独的 in-tree refcpu 副本。
