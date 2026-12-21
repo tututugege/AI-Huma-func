@@ -5,8 +5,8 @@
 轻量、高性能的 RISC-V 全系统功能模拟器（M/S/U 三个特权级，Linux 可启动）。寄存器宽度由 `XLEN` 编译开关决定。
 **main 上只维护 `rv64gc`（`XLEN=64`、`FP=1`、`RVC=1`）。** `rv32` 的整套代码、测试、Linux 镜像脚本保留在分支 `rv32-legacy`（删除前的 main）。
 
-- RV64IMA（含 `*W`、`lwu/ld/sd`、`amo*.d`、`lr/sc.d`）+ Zba/Zbb/Zbs/Zbc/Zbkb/Zbkx（合称 "B" + `zbc`/`zbkb`/`zbkx`）+ `Zicond`（`czero.eqz`/`czero.nez`），F/D（默认 `FP=1`），`RVC=1` 开 C（注意 `Makefile` 中 `RVC` 默认仍为 `0`，`rv64gc` 构建须显式传 `RVC=1`）
-- 地址翻译 Sv39；检查点格式版本 5（F/D）/ 4（`FP=0`）；Spike ISA（`exec.cpp`）按开关为 `rv64imafdcb_zbc_zbkb_zbkx_zicond`（`FP=1,RVC=1`）、`rv64imafdb_zbc_zbkb_zbkx_zicond`（`FP=1,RVC=0`）、`rv64imacb_zbc_zbkb_zbkx_zicond`（`FP=0,RVC=1`）、`rv64imab_zbc_zbkb_zbkx_zicond`（`FP=0,RVC=0`）
+- RV64IMA（含 `*W`、`lwu/ld/sd`、`amo*.d`、`lr/sc.d`）+ Zba/Zbb/Zbs/Zbc/Zbkb（合称 "B" + `zbc`/`zbkb`）+ `Zicond`（`czero.eqz`/`czero.nez`），F/D（默认 `FP=1`），`RVC=1` 开 C（注意 `Makefile` 中 `RVC` 默认仍为 `0`，`rv64gc` 构建须显式传 `RVC=1`）
+- 地址翻译 Sv39；检查点格式版本 5（F/D）/ 4（`FP=0`）；Spike ISA（`exec.cpp`）按开关为 `rv64imafdcb_zbc_zbkb_zicond`（`FP=1,RVC=1`）、`rv64imafdb_zbc_zbkb_zicond`（`FP=1,RVC=0`）、`rv64imacb_zbc_zbkb_zicond`（`FP=0,RVC=1`）、`rv64imab_zbc_zbkb_zicond`（`FP=0,RVC=0`）
 - Linux 5.15.170 + OpenSBI，启动到 `rv64 login:`
 
 `include/xlen.h` 仍定义 `xlen_t`，源码里还留有 `XLEN==32` 的零星条件分支（死代码，不再测试）；默认 `XLEN=64`，物理地址空间见下文，不支持 4 GiB 以上的物理地址。
@@ -56,12 +56,12 @@ standalone 的行为：
 
 ### 3. 启动 Linux
 
-镜像由 `linux/mkimage.sh` 生成，细节见 [linux/README.md](linux/README.md)。预先构建好的 rv64gc 内核/OpenSBI/rootfs 目录位于 `~/work/AI-Huma-data/linux_rv64gc`（无 C 的旧版 `linux_rv64` 仅作对照；`rv32` 已归档至 `rv32-legacy`）。
+镜像由 `linux/mkimage.sh` 生成，细节见 [linux/README.md](linux/README.md)。预先构建好的 rv64gc 内核/OpenSBI/rootfs 目录按本地路径 `<LINUX_RV64GC_DIR>` 指定（无 C 的旧版 `linux_rv64` 仅作对照；`rv32` 已归档至 `rv32-legacy`）。
 
 ```bash
 # rv64gc（注意 linux/mkimage.sh 默认仍为 KOFF=0x400000/DTS=ttg.dts，rv64 须显式传入）
 make RVC=1 no_spike -j4
-KOFF=0x200000 DTS=ttg64gc.dts MEM=0x10000000 bash linux/mkimage.sh ~/work/AI-Huma-data/linux_rv64gc /tmp/linux64gc.bin
+KOFF=0x200000 DTS=ttg64gc.dts MEM=0x10000000 bash linux/mkimage.sh <LINUX_RV64GC_DIR> /tmp/linux64gc.bin
 REF_UNBUF=1 ./a.out.nospike --image /tmp/linux64gc.bin       # 到 "rv64 login:"，约 1–5 秒（快速路径）
 ```
 
@@ -81,7 +81,7 @@ rv64 的定向测试（约 33 万条指令的 ISA 测试、Sv39 测试，以及 
 SPIKE_SRC=... SPIKE_BUILD=... bash tests/rv64/run.sh <工作目录>     # 需要 trace-model 检出在 ../trace-model（或 TRACE=<路径>）和 RISC-V 交叉编译器
 ```
 
-官方 riscv-tests 的 `rv64uf`（11 个）和 `rv64ud`（12 个）自检用例用 `tests/rv64/riscv-tests-fp.sh <工作目录>` 跑（`RISCV_TESTS` 指向带 `isa/` 的检出，默认 `~/work/simulator/baremetal/riscv-tests`）：每个既要自检通过（`a0 = 0` 后 `ebreak`），又要和 Spike 逐条一致；23 个全部通过。
+官方 riscv-tests 的 `rv64uf`（11 个）和 `rv64ud`（12 个）自检用例用 `tests/rv64/riscv-tests-fp.sh <工作目录>` 跑（`RISCV_TESTS` 指向带 `isa/` 的检出，需通过 `RISCV_TESTS=<RISCV_TESTS_DIR>` 指定本地检出路径）：每个既要自检通过（`a0 = 0` 后 `ebreak`），又要和 Spike 逐条一致；23 个全部通过。
 
 同一个脚本在最后还会构建 `FP=1` 的 Spike 对拍版本，跑三个浮点测试（`FP_TESTS=0` 跳过）：`rv64-fp`（约 13 万行汇编、35 万条指令：F/D 每条指令 × 5 种舍入模式 × 特殊操作数，含 NaN-boxing、动态舍入、`fcsr` 访问、`flw/fld/fsw/fsd`）、`rv64-fp-trap`（`mstatus.FS` 为 Off 时的非法指令、保留的舍入模式/格式/编码、FS/SD 随浮点状态变化）和 `fp-kernels`（编译器生成的矩阵乘、Horner、牛顿迭代、整数和浮点互转）；每条指令之后由 Spike 逐条比对 x、f 寄存器和全部 CSR，三个全部一致。
 
@@ -222,9 +222,9 @@ SPIKE_SRC=... SPIKE_BUILD=... bash tests/rv64/run.sh <工作目录>     # 需要
 - `misa.C` 置位；`jalr` 目标只清第 0 位；`mepc`/`sepc` 只清第 0 位；`medeleg` 第 0 位（取指地址未对齐）只读 0。
 - 快速路径（基本块缓存）也支持压缩指令：每条指令记字节偏移和长度，压缩指令展开后按 32 位指令解码；块遇到跨页的 32 位指令、48 位编码或非法编码就停下交给 `RISCV()`。带 C 的 Linux 启动实测快速路径约 300 MIPS（15 亿条指令 4.6 s），只走 `RISCV()` 单步约 50 MIPS。快速路径与单步路径的状态摘要（`REF_STATE_DIGEST_BLOCK` / `REF_NO_FAST`，含 CSR）在 Linux 前 1 亿条指令和 58 个测试程序上逐块一致。
 - 不支持：48 位及更长的指令编码（当作非法指令）、`misa` 的 C 位不可写（不能关掉）、Zc*（Zcb/Zcmp 等）。
-- Spike 对拍的 ISA 串加 `c`（`rv64imafdcb_zbc_zbkb_zbkx_zicond`）；`scripts/build_spike.sh` 认 `RVC=1`。
+- Spike 对拍的 ISA 串加 `c`（`rv64imafdcb_zbc_zbkb_zicond`）；`scripts/build_spike.sh` 认 `RVC=1`。
 - 测试 `tests/rv64/rvc.sh <工作目录>`（及 `tests/rv64/riscv-tests-uc.sh`）：`tests/rv64/gen_rvc.py` 生成的定向测试（全部 16 位编码里非访存、非跳转的在随机寄存器值上执行；全部访存编码，含 FS 开 / 关的浮点；`c.j` / `c.jal` / `c.beqz` / `c.bnez` 前后向多种偏移、`c.jr` / `c.jalr` 每个寄存器；32 位指令跨 cache line / 跨页；Sv39 下第二个半字缺页），trace-model 的 cpu-tests 带 C 编译，官方 `riscv-tests` 的 `rv64uc`，每条指令与 Spike 比较。cpu-tests 里有已知的 5 个不通过项：都是测试源码假定 4 字节指令（中断向量表的 4 字节槽位、`trap-precise-store` 用 `+8` 跳过 `ecall; sw`），以及不带 C 时也有的两个平台差异。
-- Linux：`linux/ttg64gc.dts`（`riscv,isa = "rv64imafdc"`）；内核和 OpenSBI 带 C 编译（`CONFIG_RISCV_ISA_C=y`、`PLATFORM_RISCV_ISA=rv64imafdc_zicsr_zifencei`），用户态仍是 `rv64g`（不带 C）；镜像 `~/work/AI-Huma-data/linux_rv64gc/`。
+- Linux：`linux/ttg64gc.dts`（`riscv,isa = "rv64imafdc"`）；内核和 OpenSBI 带 C 编译（`CONFIG_RISCV_ISA_C=y`、`PLATFORM_RISCV_ISA=rv64imafdc_zicsr_zifencei`），用户态仍是 `rv64g`（不带 C）；镜像位于本地 `<LINUX_RV64GC_DIR>`。
 
 ---
 

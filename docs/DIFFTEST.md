@@ -14,7 +14,7 @@
 ### 1.1 standalone Spike Difftest
 - 入口：`main.cpp`
 - 运行方式：`build-spike/a.out --image your_image.bin --diff`
-- 依赖：需要 Spike 构建（`SPIKE=1`，推荐用 `scripts/build_spike.sh`）；`main` 只维护 `rv64gc`（`XLEN=64 FP=1 RVC=1`），Spike 的 ISA（`exec.cpp`）为 `rv64imafdcb_zbc_zbkb_zbkx_zicond`（`RVC=0` 时去掉 `c`，`FP=0` 时去掉 `fd`）
+- 依赖：需要 Spike 构建（`SPIKE=1`，推荐用 `scripts/build_spike.sh`）；`main` 只维护 `rv64gc`（`XLEN=64 FP=1 RVC=1`），Spike 的 ISA（`exec.cpp`）为 `rv64imafdcb_zbc_zbkb_zicond`（`RVC=0` 时去掉 `c`，`FP=0` 时去掉 `fd`）
 - 详细的构建、结果、已知差异：[SPIKE_DIFFTEST.md](SPIKE_DIFFTEST.md)
 - 作用：让 `function-model` 自己作为 DUT，与 Spike 逐条比对
 - 仅 `--mode normal` 可用；`--diff` 走通用执行循环，不经过基本块快速路径

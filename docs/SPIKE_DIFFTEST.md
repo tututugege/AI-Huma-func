@@ -6,11 +6,11 @@
 
 ```bash
 # 本地构建带 Spike 逐条对拍的 function-model（产物在仓库外，不污染普通构建）
-XLEN=64 FP=1 RVC=1 SPIKE_SRC=~/rv64spec/riscv-isa-sim SPIKE_BUILD=~/rv64spec/riscv-isa-sim/build_local \
-  OUT=~/rv64spec/fm_spike64 bash scripts/build_spike.sh
+XLEN=64 FP=1 RVC=1 SPIKE_SRC=<SPIKE_SRC> SPIKE_BUILD=<SPIKE_BUILD> \
+  OUT=<FM_SPIKE64_OUT> bash scripts/build_spike.sh
 
 # 单镜像对拍
-REF_UNBUF=1 REF_MAX_INSTS=<n> ~/rv64spec/fm_spike64/a.out --image <image.bin> --diff
+REF_UNBUF=1 REF_MAX_INSTS=<n> <FM_SPIKE64_OUT>/a.out --image <image.bin> --diff
 ```
 
 - **集群 / 共享存储现成静态版**（计算节点与本机通用）：`$CLUSTER_DATA_DIR/tools/spike/bin/fm_spike64`（源码位于 `$CLUSTER_DATA_DIR/tools/riscv-isa-sim/`）。
@@ -18,7 +18,7 @@ REF_UNBUF=1 REF_MAX_INSTS=<n> ~/rv64spec/fm_spike64/a.out --image <image.bin> --
 
 ## 2. Spike 配置与已知平台差异
 
-- Spike ISA（`exec.cpp`）：`rv64imafdcb_zbc_zbkb_zbkx_zicond`（Sv39，特权级 MSU，**无 PMP**）。
+- Spike ISA（`exec.cpp`）：`rv64imafdcb_zbc_zbkb_zicond`（Sv39，特权级 MSU，**无 PMP**）。
 - 对不在 `function-model` 白名单里的 CSR，模型陷入非法指令，同步给 Spike（`force_sync`）；MMIO 与平台中断同样由模型主导并同步给 Spike。
 - **2 个已知平台差异测试**：`timer-interrupt-mask`（`mip.MTIP`）与 `software-interrupt-vectored`（`mip.MSIP`），因 Spike 无本平台 CLINT 定时器/软件中断源，读 `mip` 为 0，以 `function-model` 为准。
 
