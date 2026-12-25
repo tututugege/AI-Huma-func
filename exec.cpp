@@ -1659,7 +1659,18 @@ void fast_decode(uint32_t in, Ref_cpu::FastInsn &e) {
     if (f3 == 0 || f3 == 1) op = F_NOP;
     break;
   case number_10_opcode_ecall:
-    if (f3 != 0 && f3 != 4) { op = F_CSR; e.imm = in; }  // executed by RV32CSR(); funct3 0 (ecall, mret, wfi, ...) is slow
+    if (f3 != 0 && f3 != 4) {
+      // Extended RVA22/23 CSRs (menvcfg/senvcfg/stimecmp/Zicntr) fall back to RISCV() so
+      // mcycle/minstret flushing, mcycle_written/minstret_written, and Sstc visible_mip() stay exact.
+      const uint32_t ca = (in >> 20) & 0xFFFu;
+      if (ca != number_menvcfg && ca != number_senvcfg && ca != number_stimecmp &&
+          ca != number_mcounteren && ca != number_scounteren && ca != number_mcountinhibit &&
+          ca != number_mcycle && ca != number_minstret &&
+          ca != number_cycle && ca != number_time && ca != number_instret) {
+        op = F_CSR;
+        e.imm = in;
+      }
+    }
     break;
   }
   // an instruction without side effects that writes x0 does nothing
@@ -1731,6 +1742,7 @@ void Ref_cpu::fast_run_impl(uint32_t &finished_intervals, uint64_t budget, uint3
   uint64_t ctx = ctx_base | ep;
   uint64_t bbl = current_bb_len;      // U mode: instructions in the current basic block (written back at exit)
   uint64_t last_digest = 0;
+  uint64_t csr_trapped = 0;
 
   FastBlock *b = nullptr;
   const FastInsn *op = nullptr;
@@ -2010,7 +2022,6 @@ L_EXIT:
   FAST_XLATE(2u, tctx_st)                                                                                            \
   if ((int32_t)p >= 0) BAIL();                                                                                       \
   {                                                                                                                  \
-    if (state.reserve_valid && state.reserve_addr == p) state.reserve_valid = false;                                 \
     const uint32_t off = p & 3u;                                                                                     \
     const uint32_t m = (SIZE_MASK) << (off * 8);                                                                     \
     const uint32_t wd = (x[op->rs2] & (SIZE_MASK)) << (off * 8);                                                     \
@@ -2046,7 +2057,6 @@ L_EXIT:
   FAST_XLATE(2u, tctx_st)                                                                                            \
   if ((int32_t)p >= 0) BAIL();                                                                                       \
   {                                                                                                                  \
-    if (state.reserve_valid && state.reserve_addr == p) state.reserve_valid = false;                                 \
     uint32_t &w0 = mem[(p & 0x7FFFFFFFu) >> 2];                                                                      \
     uint32_t &w1 = mem[((p & 0x7FFFFFFFu) >> 2) + 1];                                                                \
     const xlen_t sv = x[op->rs2];                                                                                    \
@@ -2165,7 +2175,7 @@ L_CSR: {
   state.store = false;
   is_io = false;
   force_sync = false;
-  sync_timer_csrs(state, sim_time, device_effects_enable && interrupt_delivery_enable, seip_ext);
+  state.csr[csr_sip] = visible_sip();
   ilen = 4;   // the fast path only holds 32-bit instructions
   RV32CSR();
   state.gpr[0] = 0;
@@ -2173,9 +2183,10 @@ L_CSR: {
   if (U) bbl += b->n;
   {
     const xlen_t mst = state.csr[csr_mstatus];
+    const uint32_t mip_now = interrupt_delivery_enable ? visible_mip() : 0u;
     bool ok = !is_exception && !illegal_exception && state.pc == ipc + 4 && privilege == priv &&
               state.csr[csr_satp] == satp && state.csr[csr_mie] == mie0 && state.csr[csr_mip] == mip0 &&
-              ((mst & kMstatusDataMask) == (mst0 & kMstatusDataMask));
+              mip_now == mip_eff && ((mst & kMstatusDataMask) == (mst0 & kMstatusDataMask));
     if (ok && irq_possible) {
       // an interrupt that is pending and enabled may have become deliverable (mstatus.SIE/MIE, mideleg, ...)
       evaluate_interrupts(mip_eff);
@@ -2184,6 +2195,7 @@ L_CSR: {
              S_software_interrupt || S_timer_interrupt || S_external_interrupt);
     }
     if (!ok) {
+      if (is_exception || illegal_exception) csr_trapped = 1;
       pc = state.pc;
       goto out;
     }
@@ -2253,8 +2265,9 @@ out:
       illegal_exception = page_fault_load = page_fault_inst = page_fault_store = false;
       breakpoint_exception = false;
       state.store = false;
-      if ((ext_csr[5] & 1u) == 0) ext_csr[6] += done;  // mcycle
-      if ((ext_csr[5] & 4u) == 0) ext_csr[7] += done;  // minstret
+      const uint64_t retired = done - csr_trapped;
+      if ((ext_csr[5] & 1u) == 0) ext_csr[6] += retired;  // mcycle
+      if ((ext_csr[5] & 4u) == 0) ext_csr[7] += retired;  // minstret
       state.csr[csr_sip] = visible_sip();
     }
   }
@@ -3375,11 +3388,6 @@ void Ref_cpu::RV32CSR() {
     return old_val & ~operand;
   };
 
-  if (funct3 == 4) {
-    illegal_exception = true;
-    exception(inst_tval());
-    return;
-  }
   if (funct3 == 0) {
     const uint32_t f7 = BITS(Instruction, 31, 25);
     const bool is_sfence_vma = (f7 == 0b0001001 || f7 == 0b0001011) && rd == 0;  // sfence.vma & Svinval sinval.vma
@@ -4537,10 +4545,6 @@ void Ref_cpu::store_data_word() {
   uint32_t write_size =
       (state.store_strb == 0b1) ? 1 : ((state.store_strb == 0b11) ? 2 : 4);
   check_mem_range_or_log("store_data", p_addr, write_size);
-  if (state.store && state.reserve_valid && state.reserve_addr == p_addr) {
-    // Keep exported state semantics aligned with the old in-tree refcpu.
-    state.reserve_valid = false;
-  }
   int offset = p_addr & 0x3;
   uint32_t wstrb = state.store_strb << offset;
   uint32_t wdata = static_cast<uint32_t>(state.store_data) << (offset * 8);
