@@ -307,6 +307,13 @@ void refcpu_set_interrupt_delivery(RefCpuContext *ctx, bool enable) {
   ctx->cpu.interrupt_delivery_enable = enable;
 }
 
+void refcpu_set_ebreak_trap(RefCpuContext *ctx, bool enable) {
+  if (ctx == nullptr) {
+    return;
+  }
+  ctx->cpu.ebreak_trap = enable;
+}
+
 void refcpu_set_next_csr_read(RefCpuContext *ctx, uint32_t csr_addr,
                               refcpu_xlen_t value) {
   if (ctx == nullptr) {

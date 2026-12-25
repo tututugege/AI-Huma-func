@@ -1236,7 +1236,12 @@ void Ref_cpu::RV32A() {
   const xlen_t reg_rdata2 = state.gpr[reg_b_index];
 
   const bool dword = funct3 == 3;
-  if (funct3 != 2 && funct3 != 3) {
+  // Ssstrict: validate AMO funct3, funct5, and LR rs2==0 at decode before alignment/TLB checks (matches Spike).
+  const bool amo_f5_ok =
+      (funct5 == 0 || funct5 == 1 || funct5 == 3 || funct5 == 4 ||
+       funct5 == 8 || funct5 == 12 || funct5 == 16 || funct5 == 20 ||
+       funct5 == 24 || funct5 == 28 || (funct5 == 2 && reg_b_index == 0));
+  if ((funct3 != 2 && funct3 != 3) || !amo_f5_ok) {
     illegal_exception = true;
     return;
   }
@@ -1246,8 +1251,10 @@ void Ref_cpu::RV32A() {
   uint32_t p_addr = static_cast<uint32_t>(v_addr);
 
   if (v_addr % amo_size != 0) {
-    std::cerr << "Misaligned AMO Access! addr: 0x" << std::hex << v_addr << std::endl;
-    exit(-1);
+    if (funct5 == 2) misalign_load = true;
+    else misalign_store = true;
+    exception(v_addr);
+    return;
   }
 
   const xlen_t amo_mstatus = state.csr[csr_mstatus];
@@ -1488,7 +1495,9 @@ void fast_decode(uint32_t in, Ref_cpu::FastInsn &e) {
   case number_0_opcode_lui: op = F_LUI; e.imm = immU(in); break;
   case number_1_opcode_auipc: op = F_AUIPC; e.imm = immU(in); break;
   case number_2_opcode_jal: op = F_JAL; e.imm = immJ(in); break;
-  case number_3_opcode_jalr: op = F_JALR; e.imm = immI(in); break;
+  case number_3_opcode_jalr:
+    if (f3 == 0) { op = F_JALR; e.imm = immI(in); }
+    break;
   case number_4_opcode_beq:
     e.imm = immB(in);
     switch (f3) {
@@ -1631,7 +1640,9 @@ void fast_decode(uint32_t in, Ref_cpu::FastInsn &e) {
       else if (f3 == 5) op = F_RORW;
     }
     break;
-  case number_9_opcode_fence: op = F_NOP; break;
+  case number_9_opcode_fence:
+    if (f3 == 0 || f3 == 1) op = F_NOP;
+    break;
   case number_10_opcode_ecall:
     if (f3 != 0 && f3 != 4) { op = F_CSR; e.imm = in; }  // executed by RV32CSR(); funct3 0 (ecall, mret, wfi, ...) is slow
     break;
@@ -2655,6 +2666,8 @@ void Ref_cpu::exception(xlen_t trap_val) {
   const bool medeleg_page_fault_store = can_deleg && ((medeleg >> 15) & 1);
   const bool medeleg_illegal_inst     = can_deleg && ((medeleg >> 2) & 1);
   const bool medeleg_breakpoint       = can_deleg && ((medeleg >> 3) & 1);
+  const bool medeleg_misalign_load    = can_deleg && ((medeleg >> 4) & 1);
+  const bool medeleg_misalign_store   = can_deleg && ((medeleg >> 6) & 1);
 
   const bool m_irq_any =
       M_external_interrupt || M_software_interrupt || M_timer_interrupt ||
@@ -2668,6 +2681,8 @@ void Ref_cpu::exception(xlen_t trap_val) {
       (ecall && (privilege == 1) && !medeleg_S_ecall) ||
       (ecall && (privilege == 3)) ||
       (page_fault_inst && !medeleg_page_fault_inst) ||
+      (misalign_load && !medeleg_misalign_load) ||
+      (misalign_store && !medeleg_misalign_store) ||
       (page_fault_load && !medeleg_page_fault_load) ||
       (page_fault_store && !medeleg_page_fault_store) ||
       (illegal_exception && !medeleg_illegal_inst) ||
@@ -2678,6 +2693,8 @@ void Ref_cpu::exception(xlen_t trap_val) {
       (ecall && (privilege == 0) && medeleg_U_ecall) ||
       (ecall && (privilege == 1) && medeleg_S_ecall) ||
       (page_fault_inst && medeleg_page_fault_inst) ||
+      (misalign_load && medeleg_misalign_load) ||
+      (misalign_store && medeleg_misalign_store) ||
       (page_fault_load && medeleg_page_fault_load) ||
       (page_fault_store && medeleg_page_fault_store) ||
       (illegal_exception && medeleg_illegal_inst) ||
@@ -2738,6 +2755,10 @@ void Ref_cpu::exception(xlen_t trap_val) {
       exception_code = 9;
     else if (page_fault_inst && !medeleg_page_fault_inst)
       exception_code = 12;
+    else if (misalign_load && !medeleg_misalign_load)
+      exception_code = 4;
+    else if (misalign_store && !medeleg_misalign_store)
+      exception_code = 6;
     else if (page_fault_load && !medeleg_page_fault_load)
       exception_code = 13;
     else if (page_fault_store && !medeleg_page_fault_store)
@@ -2807,6 +2828,10 @@ void Ref_cpu::exception(xlen_t trap_val) {
       exception_code = 8;
     else if (page_fault_inst && medeleg_page_fault_inst)
       exception_code = 12;
+    else if (misalign_load && medeleg_misalign_load)
+      exception_code = 4;
+    else if (misalign_store && medeleg_misalign_store)
+      exception_code = 6;
     else if (page_fault_load && medeleg_page_fault_load)
       exception_code = 13;
     else if (page_fault_store && medeleg_page_fault_store)
@@ -3022,6 +3047,7 @@ bool Ref_cpu::take_forced_interrupt(xlen_t cause, uint8_t target_privilege,
   state.store = false;
   state.store_addr = state.store_data = state.store_strb = 0;
   page_fault_inst = page_fault_load = page_fault_store = false;
+  misalign_load = misalign_store = false;
   illegal_exception = false;
   breakpoint_exception = false;
   is_io = false;
@@ -3043,7 +3069,7 @@ void Ref_cpu::RISCV() {
 
   is_csr = is_exception = is_br = br_taken = false;
   illegal_exception = page_fault_load = page_fault_inst = page_fault_store =
-      asy = false;
+      misalign_load = misalign_store = asy = false;
   breakpoint_exception = false;
   state.store = false;
   is_io = false;
@@ -3132,8 +3158,12 @@ void Ref_cpu::RISCV() {
   }
 
   // RISC-V semihosting marker: slli x0,x0,0x1f ; ebreak ; srai x0,x0,7. OpenSBI's generic platform probes it and
-  // expects a breakpoint trap; any other ebreak keeps ending the simulation (the bare-metal tests' exit).
-  if (Instruction == INST_EBREAK && ilen == 4 && (p_addr & 3u) == 0 && load_word(p_addr - 4) == 0x01f01013u && load_word(p_addr + 4) == 0x40705013u) {
+  // expects a breakpoint trap; when ebreak_trap is enabled any ebreak/c.ebreak traps (cause 3, tval = pc); otherwise
+  // non-marker ebreak ends the simulation (the bare-metal tests' exit).
+  const bool is_semihost_ebreak =
+      (Instruction == INST_EBREAK && ilen == 4 && (p_addr & 3u) == 0 &&
+       load_word(p_addr - 4) == 0x01f01013u && load_word(p_addr + 4) == 0x40705013u);
+  if (Instruction == INST_EBREAK && (ebreak_trap || is_semihost_ebreak)) {
     if (std::getenv("REF_PC_RING")) fprintf(stderr, "[bp] pc=0x%08x mtvec=0x%08x a3=0x%08x\n", state.pc, state.csr[csr_mtvec], state.gpr[13]);
     breakpoint_exception = true;
     exception(state.pc);
@@ -3315,6 +3345,11 @@ void Ref_cpu::RV32CSR() {
     return old_val & ~operand;
   };
 
+  if (funct3 == 4) {
+    illegal_exception = true;
+    exception(inst_tval());
+    return;
+  }
   if (funct3 == 0) {
     const bool is_sfence_vma =
         BITS(Instruction, 31, 25) == 0b0001001 && rd == 0;
@@ -3832,6 +3867,10 @@ void Ref_cpu::RV32IM() {
     break;
   }
   case number_3_opcode_jalr: { // jalr
+    if (funct3 != 0) {
+      illegal_exception = true;
+      return;
+    }
     is_br = true;
     br_taken = true;
     next_pc = (reg_rdata1 + static_cast<xlen_t>(immI(Instruction))) & ~xlen_t(RVC ? 1 : 3);
@@ -3839,7 +3878,6 @@ void Ref_cpu::RV32IM() {
     break;
   }
   case number_4_opcode_beq: { // beq, bne, blt, bge, bltu, bgeu
-    is_br = true;
     bool taken = false;
     switch (funct3) {
     case 0: taken = reg_rdata1 == reg_rdata2; break;
@@ -3848,8 +3886,9 @@ void Ref_cpu::RV32IM() {
     case 5: taken = s_rdata1 >= s_rdata2; break;
     case 6: taken = reg_rdata1 < reg_rdata2; break;
     case 7: taken = reg_rdata1 >= reg_rdata2; break;
-    default: break;
+    default: illegal_exception = true; return;
     }
+    is_br = true;
     if (taken) {
       br_taken = true;
       next_pc = state.pc + static_cast<xlen_t>(immB(Instruction));
@@ -3869,8 +3908,9 @@ void Ref_cpu::RV32IM() {
     default: illegal_exception = true; return;
     }
     if (v_addr % access_size != 0) {
-      std::cerr << "Misaligned Load! addr: 0x" << std::hex << v_addr << std::endl;
-      exit(-1);
+      misalign_load = true;
+      exception(v_addr);
+      return;
     }
 
     const xlen_t load_mstatus = state.csr[csr_mstatus];
@@ -3949,8 +3989,9 @@ void Ref_cpu::RV32IM() {
       illegal_exception = true; return;
     }
     if (v_addr % access_size != 0) {
-      std::cerr << "Misaligned Store! addr: 0x" << std::hex << v_addr << std::endl;
-      exit(-1);
+      misalign_store = true;
+      exception(v_addr);
+      return;
     }
 
     const xlen_t store_mstatus = state.csr[csr_mstatus];
@@ -4031,7 +4072,7 @@ void Ref_cpu::RV32IM() {
         wr((reg_rdata1 >> shamt) & 1);
       } else if (funct7s == 0x34) { // rev8: rv32 imm = 0x698, rv64 imm = 0x6b8 (shamt = 56)
         if (reg_b_index == 24 && funct7 == 0x35u) wr(xlen_rev8(reg_rdata1));
-      } else if (funct7s == 0x14) { // orc.b
+      } else if (funct7 == 0x14) { // orc.b (bit 25 must be 0, MATCH_ORC_B = 0x28705013)
         if (reg_b_index == 7) wr(xlen_orcb(reg_rdata1));
       }
       break;
@@ -4201,7 +4242,11 @@ void Ref_cpu::RV32IM() {
     }
     break;
   }
-  case number_9_opcode_fence: { // fence, fence.i
+  case number_9_opcode_fence: { // fence (f3=0), fence.i (f3=1); f3>=2 reserved
+    if (funct3 != 0 && funct3 != 1) {
+      illegal_exception = true;
+      return;
+    }
     break;
   }
   default: {

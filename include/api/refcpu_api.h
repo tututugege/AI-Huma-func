@@ -109,6 +109,7 @@ void refcpu_set_uart_print(RefCpuContext *ctx, bool enable);
 void refcpu_set_ref_only(RefCpuContext *ctx, bool enable);
 void refcpu_set_device_effects(RefCpuContext *ctx, bool enable);
 void refcpu_set_interrupt_delivery(RefCpuContext *ctx, bool enable);
+void refcpu_set_ebreak_trap(RefCpuContext *ctx, bool enable);
 void refcpu_set_next_csr_read(RefCpuContext *ctx, uint32_t csr_addr,
                               refcpu_xlen_t value);
 bool refcpu_take_forced_interrupt(RefCpuContext *ctx, refcpu_xlen_t cause,

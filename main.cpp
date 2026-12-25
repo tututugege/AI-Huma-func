@@ -59,6 +59,8 @@ int main(int argc, char *argv[]) {
         config.restore_mem_only = true;
       else if (arg == "--diff")
         config.difftest = true;
+      else if (arg == "--ebreak-trap")
+        ref_cpu.ebreak_trap = true;
     }
   }
 
@@ -88,6 +90,10 @@ int main(int argc, char *argv[]) {
   if (const char *env = std::getenv("REF_FORCE_REF_ONLY");
       env != nullptr && env[0] != '\0' && env[0] != '0') {
     ref_cpu.ref_only = true;
+  }
+  if (const char *env = std::getenv("REF_EBREAK_TRAP");
+      env != nullptr && env[0] != '\0' && env[0] != '0') {
+    ref_cpu.ebreak_trap = true;
   }
   ref_cpu.exec(config);
 

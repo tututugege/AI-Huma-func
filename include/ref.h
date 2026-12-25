@@ -212,8 +212,11 @@ public:
   bool page_fault_inst;
   bool page_fault_load;
   bool page_fault_store;
+  bool misalign_load = false;
+  bool misalign_store = false;
   bool illegal_exception;
-  bool breakpoint_exception; // ebreak inside the semihosting marker sequence: a real breakpoint trap (cause 3)
+  bool breakpoint_exception; // ebreak inside the semihosting marker sequence or with ebreak_trap=true: breakpoint trap (cause 3)
+  bool ebreak_trap = false;  // when true, any ebreak/c.ebreak traps (cause 3, tval=pc) instead of ending simulation
 
   bool M_software_interrupt;
   bool M_timer_interrupt;
