@@ -44,6 +44,7 @@ RefCpuState export_state(const Ref_cpu &cpu) {
   state.reserve_valid = cpu.state.reserve_valid;
   state.reserve_addr = cpu.state.reserve_addr;
   state.privilege = cpu.privilege;
+  std::memcpy(state.ext_csr, cpu.ext_csr, sizeof(state.ext_csr));
   return state;
 }
 
@@ -67,6 +68,7 @@ void import_state(Ref_cpu &cpu, const RefCpuState &state) {
   cpu.page_fault_load = state.page_fault_load;
   cpu.page_fault_store = state.page_fault_store;
   cpu.privilege = state.privilege;
+  std::memcpy(cpu.ext_csr, state.ext_csr, sizeof(cpu.ext_csr));
 }
 
 } // namespace
@@ -130,7 +132,13 @@ uint32_t refcpu_fcsr(const RefCpuContext *ctx) {
 refcpu_xlen_t refcpu_csr(const RefCpuContext *ctx, int idx) {
   if (idx == csr_mip) return ctx->cpu.visible_mip();
   if (idx == csr_sip) return ctx->cpu.visible_sip();
+  if (idx >= kBaseCsrNum && idx < kTotalCsrNum) return ctx->cpu.ext_csr[idx - kBaseCsrNum];
   return ctx->cpu.state.csr[idx];
+}
+void refcpu_set_ext_csr(RefCpuContext *ctx, int ext_idx, refcpu_xlen_t value) {
+  if (ctx != nullptr && ext_idx >= 0 && ext_idx < kExtCsrNum) {
+    ctx->cpu.ext_csr[ext_idx] = value;
+  }
 }
 refcpu_xlen_t refcpu_pc(const RefCpuContext *ctx) { return ctx->cpu.state.pc; }
 uint8_t refcpu_privilege(const RefCpuContext *ctx) { return ctx->cpu.privilege; }

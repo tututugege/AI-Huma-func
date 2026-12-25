@@ -36,3 +36,9 @@ constexpr xlen_t kSstatusMask = 0x00000003000c6122ull;    // visible bits (UXL i
 #endif
 constexpr xlen_t kSstatusWmask = 0x00000000000c6122ull;   // writable bits: UXL is read-only (64-bit only)
 constexpr xlen_t kMstatusReset = 0x0000000A00000000ull;
+// RVA22/23 light CSR WARL write masks (aligned with native Spike RV64GC + Zicntr + Sstc):
+constexpr xlen_t kMenvcfgWmask = 0x8000000000000001ull;       // STCE (bit 63) | FIOM (bit 0)
+constexpr xlen_t kSenvcfgWmask = 0x0000000000000001ull;       // FIOM (bit 0)
+constexpr xlen_t kCounterenWmask = 0x0000000000000007ull;     // IR (bit 2) | TM (bit 1) | CY (bit 0)
+constexpr xlen_t kMcountinhibitWmask = 0x0000000000000005ull; // IR (bit 2) | CY (bit 0); bit 1 hardwired 0
+constexpr xlen_t kMenvcfgStce = xlen_t(1) << 63;

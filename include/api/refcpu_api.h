@@ -39,6 +39,8 @@ struct RefCpuState {
   bool reserve_valid;
   uint32_t reserve_addr;
   uint8_t privilege;
+  // Extended CSRs (indices 21..28 in enum_csr): menvcfg, senvcfg, stimecmp, mcounteren, scounteren, mcountinhibit, mcycle, minstret
+  refcpu_xlen_t ext_csr[8];
 };
 
 struct RefCpuStepInfo {
@@ -78,7 +80,8 @@ const refcpu_xlen_t *refcpu_gpr(const RefCpuContext *ctx);          // 32 intege
 const uint64_t *refcpu_fpr(const RefCpuContext *ctx);               // 32 FP registers
 uint32_t refcpu_fcsr(const RefCpuContext *ctx);                     // frm << 5 | fflags
 #endif
-refcpu_xlen_t refcpu_csr(const RefCpuContext *ctx, int idx);        // RefCpuState::csr[idx] (mip / sip: the visible values)
+refcpu_xlen_t refcpu_csr(const RefCpuContext *ctx, int idx);        // RefCpuState::csr[idx] (0..20) or ext_csr[idx-21] (21..28)
+void refcpu_set_ext_csr(RefCpuContext *ctx, int ext_idx, refcpu_xlen_t value);
 refcpu_xlen_t refcpu_pc(const RefCpuContext *ctx);
 uint8_t refcpu_privilege(const RefCpuContext *ctx);
 void refcpu_reservation(const RefCpuContext *ctx, bool *valid, uint32_t *addr);

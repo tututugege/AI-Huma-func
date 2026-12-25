@@ -356,6 +356,13 @@ public:
 #endif
   uint8_t fcsr_fflags = 0;
   uint8_t fcsr_frm = 0;
+  // Extended RVA22/23 CSRs kept outside CPU_state::csr[21] so v5 checkpoints remain binary-compatible:
+  // [0]=menvcfg [1]=senvcfg [2]=stimecmp [3]=mcounteren [4]=scounteren [5]=mcountinhibit [6]=mcycle [7]=minstret
+  xlen_t ext_csr[8] = {};
+  bool mcycle_written = false;
+  bool minstret_written = false;
+  bool sstc_enabled() const { return (ext_csr[0] & kMenvcfgStce) != 0; }
+  bool sstc_stip_hw() const;
 
   // BBV / checkpoint interval in user-mode instructions; REF_INTERVAL overrides the default 1e8 (bbv and ckpt runs must agree)
   static uint64_t interval_from_env() {

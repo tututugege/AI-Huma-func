@@ -78,6 +78,31 @@ inline bool expand(uint32_t h, uint32_t &out) {
       out = enc_i(LOADFP, rdp, 2, rs1p, static_cast<int32_t>(off));
       return true;
     }
+    case 4: {  // Zcb: c.lbu, c.lhu, c.lh, c.sb, c.sh (sub-opcodes 4..7 reserved)
+      const uint32_t sub = bits(h, 12, 10);
+      if (sub == 0) {  // c.lbu rd', uimm(rs1')
+        const uint32_t off = (bits(h, 5, 5) << 1) | bits(h, 6, 6);
+        out = enc_i(LOAD, rdp, 4, rs1p, static_cast<int32_t>(off));
+        return true;
+      }
+      if (sub == 1) {  // c.lhu (h[6]==0) / c.lh (h[6]==1)
+        const uint32_t off = bits(h, 5, 5) << 1;
+        out = enc_i(LOAD, rdp, bits(h, 6, 6) ? 1u : 5u, rs1p, static_cast<int32_t>(off));
+        return true;
+      }
+      if (sub == 2) {  // c.sb rs2', uimm(rs1')
+        const uint32_t off = (bits(h, 5, 5) << 1) | bits(h, 6, 6);
+        out = enc_s(STORE, 0, rs1p, rdp, static_cast<int32_t>(off));
+        return true;
+      }
+      if (sub == 3) {  // c.sh rs2', uimm(rs1') (h[6]==1 reserved)
+        if (bits(h, 6, 6)) return false;
+        const uint32_t off = bits(h, 5, 5) << 1;
+        out = enc_s(STORE, 1, rs1p, rdp, static_cast<int32_t>(off));
+        return true;
+      }
+      return false;
+    }
     case 5: {  // c.fsd
       if (!fp) return false;
       const uint32_t off = (bits(h, 12, 10) << 3) | (bits(h, 6, 5) << 6);
@@ -129,8 +154,14 @@ inline bool expand(uint32_t h, uint32_t &out) {
         if (nz == 0) return false;
         out = enc_i(OPIMM, 2, 0, 2, sext(nz, 10));
         return true;
-      } else {  // c.lui
-        if (imm6u == 0) return false;
+      } else {  // c.lui / Zcmop (c.mop.1,3,5,7,9,11,13,15 when imm6u == 0 && rd_f == 4'b0xxx with bit0=1)
+        if (imm6u == 0) {
+          if ((rd_f & 0x11u) == 0x01u) {
+            out = 0x00000013u;  // c.mop.N -> addi x0, x0, 0
+            return true;
+          }
+          return false;
+        }
         out = (static_cast<uint32_t>(imm6) << 12) | (rd_f << 7) | 0x37u;
         return true;
       }
@@ -154,6 +185,21 @@ inline bool expand(uint32_t h, uint32_t &out) {
       if (rv64 && f < 2) {  // c.subw / c.addw
         out = enc_r(OPW, rs1p, 0, rs1p, rdp, f == 0 ? 0x20u : 0u);
         return true;
+      }
+      if (f == 2) {  // Zcb: c.mul rd', rs2' -> mul rd', rd', rs2'
+        out = enc_r(OP, rs1p, 0, rs1p, rdp, 0x01u);
+        return true;
+      }
+      if (f == 3) {  // Zcb unary ops
+        switch (bits(h, 4, 2)) {
+        case 0: out = enc_i(OPIMM, rs1p, 7, rs1p, 0xff); return true;                                          // c.zext.b
+        case 1: out = enc_i(OPIMM, rs1p, 1, rs1p, 0x604); return true;                                         // c.sext.b
+        case 2: out = rv64 ? enc_r(OPW, rs1p, 4, rs1p, 0, 0x04u) : enc_r(OP, rs1p, 4, rs1p, 0, 0x04u); return true;  // c.zext.h
+        case 3: out = enc_i(OPIMM, rs1p, 1, rs1p, 0x605); return true;                                         // c.sext.h
+        case 4: if (!rv64) return false; out = enc_r(OPW, rs1p, 0, rs1p, 0, 0x04u); return true;               // c.zext.w -> add.uw rd', rd', x0
+        case 5: out = enc_i(OPIMM, rs1p, 4, rs1p, -1); return true;                                            // c.not
+        default: return false;                                                                                 // 6, 7 reserved
+        }
       }
       return false;
     }

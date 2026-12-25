@@ -295,6 +295,7 @@ uint64_t Ref_cpu::restore_checkpoint(const std::string &filename, bool mem_only)
     fcsr_fflags = static_cast<uint8_t>(fcsr & 0x1Fu);
     fcsr_frm = static_cast<uint8_t>((fcsr >> 5) & 7u);
 #endif
+    for (auto &v : ext_csr) v = 0;
     gz_read_pod(file, interval_inst_count);
     file_interval = interval_inst_count;
   }

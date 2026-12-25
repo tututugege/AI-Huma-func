@@ -34,7 +34,17 @@ enum enum_number_csr_code {
   number_mhartid = 0xf14,
   number_mconfigptr = 0xf15,
   number_misa = 0x301,
+  number_menvcfg = 0x30a,
+  number_senvcfg = 0x10a,
+  number_stimecmp = 0x14d,
+  number_mcounteren = 0x306,
+  number_scounteren = 0x106,
+  number_mcountinhibit = 0x320,
+  number_mcycle = 0xb00,
+  number_minstret = 0xb02,
+  number_cycle = 0xc00,
   number_time = 0xc01,
+  number_instret = 0xc02,
   number_timeh = 0xc81,
 };
 
@@ -60,7 +70,20 @@ enum enum_csr {
   csr_satp,
   csr_mhartid,
   csr_misa,
+  // Extended CSRs stored outside CPU_state::csr[21] (preserves v5 checkpoint binary layout):
+  csr_menvcfg = 21,
+  csr_senvcfg = 22,
+  csr_stimecmp = 23,
+  csr_mcounteren = 24,
+  csr_scounteren = 25,
+  csr_mcountinhibit = 26,
+  csr_mcycle = 27,
+  csr_minstret = 28,
 };
+
+constexpr int kBaseCsrNum = 21;
+constexpr int kExtCsrNum = 8;
+constexpr int kTotalCsrNum = kBaseCsrNum + kExtCsrNum;
 
 inline int cvt_number_to_csr(int csr_idx) {
   int ret;

@@ -475,6 +475,11 @@ static inline uint32_t f32_classify_riscv(float32_t f) {
 }
 } // namespace
 
+bool Ref_cpu::sstc_stip_hw() const {
+  return device_effects_enable && interrupt_delivery_enable &&
+         ((sim_time + g_ref_timer_offset) >= ext_csr[2]);
+}
+
 uint32_t Ref_cpu::hw_irq_lines() const {
   uint32_t hw = static_cast<uint32_t>(state.csr[csr_mip]) & (MIP_MEIP | MIP_MSIP);
   if (device_effects_enable && interrupt_delivery_enable &&
@@ -484,6 +489,9 @@ uint32_t Ref_cpu::hw_irq_lines() const {
   if (seip_ext) {
     hw |= MIP_SEIP;
   }
+  if (sstc_enabled() && sstc_stip_hw()) {
+    hw |= MIP_STIP;
+  }
   return hw;
 }
 
@@ -491,6 +499,10 @@ uint32_t Ref_cpu::visible_mip() const {
   uint32_t m = ref_effective_mip(state.csr[csr_mip], sim_time,
                                  device_effects_enable && interrupt_delivery_enable);
   if (seip_ext) m |= MIP_SEIP;
+  if (sstc_enabled()) {
+    m &= ~static_cast<uint32_t>(MIP_STIP);
+    if (sstc_stip_hw()) m |= MIP_STIP;
+  }
   return m;
 }
 
@@ -606,6 +618,9 @@ void Ref_cpu::init(uint32_t reset_pc, const char *image, uint32_t size) {
   for (int i = 0; i < 21; i++) {
     state.csr[i] = 0;
   }
+  for (auto &v : ext_csr) v = 0;
+  mcycle_written = false;
+  minstret_written = false;
 #if FP
   state.csr[csr_misa] = (xlen_t(2) << 62) | (0x14112B | (RVC ? 4 : 0));   // MXL = 2, A B D F I M S U
 #else
@@ -2238,7 +2253,9 @@ out:
       illegal_exception = page_fault_load = page_fault_inst = page_fault_store = false;
       breakpoint_exception = false;
       state.store = false;
-      sync_timer_csrs(state, sim_time, device_effects_enable && interrupt_delivery_enable);
+      if ((ext_csr[5] & 1u) == 0) ext_csr[6] += done;  // mcycle
+      if ((ext_csr[5] & 4u) == 0) ext_csr[7] += done;  // minstret
+      state.csr[csr_sip] = visible_sip();
     }
   }
 }
@@ -2271,6 +2288,12 @@ void Ref_cpu::fast_run(uint32_t &finished_intervals, uint64_t cap, bool stop_iv,
       budget = std::min<uint64_t>(budget, g_ref_timer_cmp - now);
     }
   }
+  if (device_effects_enable && interrupt_delivery_enable && sstc_enabled() && (mie & MIP_STIP)) {
+    const uint64_t now = sim_time + g_ref_timer_offset;
+    if (now < ext_csr[2]) {
+      budget = std::min<uint64_t>(budget, ext_csr[2] - now);
+    }
+  }
   budget = std::min<uint64_t>(budget, cap);
   if (budget == 0) {
     return;
@@ -2295,7 +2318,7 @@ void Ref_cpu::exec(const SimConfig &config) {
   // Initialize Spike Reference Simulator if enabled
 #ifdef ENABLE_SPIKE
   if (config.difftest) {
-    spike_ref = std::make_unique<SpikeRef>((FP ? (RVC ? "rv64imafdcb_zbc_zbkb_zicond" : "rv64imafdb_zbc_zbkb_zicond") : (RVC ? "rv64imacb_zbc_zbkb_zicond" : "rv64imab_zbc_zbkb_zicond")), 0x80000000, 0x80000000,
+    spike_ref = std::make_unique<SpikeRef>((FP ? (RVC ? "rv64imafdcb_zbc_zbkb_zicond_zicntr_zcb_sstc_zimop_zcmop_zawrs_svinval" : "rv64imafdb_zbc_zbkb_zicond_zicntr_sstc_zimop_zawrs_svinval") : (RVC ? "rv64imacb_zbc_zbkb_zicond_zicntr_zcb_sstc_zimop_zcmop_zawrs_svinval" : "rv64imab_zbc_zbkb_zicond_zicntr_sstc_zimop_zawrs_svinval")), 0x80000000, 0x80000000,
                                            config.image_file.c_str());
   }
 #else
@@ -2915,6 +2938,8 @@ void Ref_cpu::exception(xlen_t trap_val) {
     state.csr[csr_sstatus] = mstatus & kSstatusMask;
 
     next_pc = state.csr[csr_mepc];
+    if ((ext_csr[5] & 1u) == 0) ext_csr[6]++;  // mcycle
+    if ((ext_csr[5] & 4u) == 0) ext_csr[7]++;  // mret retires and increments minstret
     if (kLogVerboseReturns &&
         (next_pc == 0xc033fc6c || next_pc == 0xc033fc70 ||
          next_pc == 0xc033fc74 || next_pc == 0xc0004f5c)) {
@@ -2948,6 +2973,8 @@ void Ref_cpu::exception(xlen_t trap_val) {
         ~xlen_t(MSTATUS_MPRV);
 
     next_pc = state.csr[csr_sepc];
+    if ((ext_csr[5] & 1u) == 0) ext_csr[6]++;  // mcycle
+    if ((ext_csr[5] & 4u) == 0) ext_csr[7]++;  // sret retires and increments minstret
     if (kLogVerboseReturns) {
       std::cerr << "[RefCPU][RET] sret -> pc=0x" << std::hex << next_pc
                 << " priv=" << std::dec << privilege << " mip=0x" << std::hex
@@ -3058,8 +3085,10 @@ bool Ref_cpu::take_forced_interrupt(xlen_t cause, uint8_t target_privilege,
 }
 
 void Ref_cpu::RISCV() {
-  sync_timer_csrs(state, sim_time,
-                  device_effects_enable && interrupt_delivery_enable, seip_ext);
+  state.csr[csr_sip] = visible_sip();
+  const xlen_t mcountinhibit_before = ext_csr[5];
+  mcycle_written = false;
+  minstret_written = false;
   if (privilege == RISCV_MODE_U) {
     if (current_bb_len == 0) {
       current_bb_head_pc = state.pc;
@@ -3278,12 +3307,9 @@ void Ref_cpu::RISCV() {
     exception(0);
     return;
   } else if (opcode == number_10_opcode_ecall) {
-    // SYSTEM 指令 (CSR, WFI, MRET等)
-    if (Instruction == INST_WFI) {
-      is_csr = false;
-    } else {
-      is_csr = true;
-    }
+    // SYSTEM 指令 (CSR, WFI, MRET, Zawrs, Svinval, Zimop 等)
+    const uint32_t f3 = BITS(Instruction, 14, 12);
+    is_csr = (f3 & 3u) != 0;
     RV32CSR();
   } else if (opcode == number_11_opcode_lrw) {
     RV32A();
@@ -3309,6 +3335,10 @@ void Ref_cpu::RISCV() {
     }
   }
   state.gpr[0] = 0;
+  if (!is_exception && !illegal_exception) {
+    if (!mcycle_written && (mcountinhibit_before & 1u) == 0) ext_csr[6]++;
+    if (!minstret_written && (mcountinhibit_before & 4u) == 0) ext_csr[7]++;
+  }
 }
 
 void Ref_cpu::RV32CSR() {
@@ -3351,8 +3381,8 @@ void Ref_cpu::RV32CSR() {
     return;
   }
   if (funct3 == 0) {
-    const bool is_sfence_vma =
-        BITS(Instruction, 31, 25) == 0b0001001 && rd == 0;
+    const uint32_t f7 = BITS(Instruction, 31, 25);
+    const bool is_sfence_vma = (f7 == 0b0001001 || f7 == 0b0001011) && rd == 0;  // sfence.vma & Svinval sinval.vma
     if (Instruction == INST_WFI) {
       // Priv Spec §3.3.3 / Spike wfi.h: WFI is illegal in U-mode (with S-mode present)
       // and in S-mode when mstatus.TW=1.
@@ -3366,8 +3396,24 @@ void Ref_cpu::RV32CSR() {
       state.pc = next_pc;
       return;
     }
+    if (Instruction == INST_WRS_NTO) {
+      // Zawrs v1.01 / Spike wrs_nto.h: illegal in S/U when mstatus.TW=1; legal bounded-wait NOP otherwise.
+      if (privilege != RISCV_MODE_M &&
+          (state.csr[csr_mstatus] & MSTATUS_TW) != 0) {
+        illegal_exception = true;
+        exception(inst_tval());
+        return;
+      }
+      state.pc = next_pc;
+      return;
+    }
+    if (Instruction == INST_WRS_STO) {
+      // Zawrs v1.01 / Spike wrs_sto.h: always legal bounded-wait NOP in M/S/U (not gated by TW).
+      state.pc = next_pc;
+      return;
+    }
     if (is_sfence_vma) {
-      // D07: SFENCE.VMA is illegal in U-mode, and in S-mode when mstatus.TVM=1.
+      // D07 + Svinval: SFENCE.VMA and SINVAL.VMA are illegal in U-mode, and in S-mode when mstatus.TVM=1.
       if (privilege == RISCV_MODE_U ||
           (privilege == RISCV_MODE_S &&
            (state.csr[csr_mstatus] & MSTATUS_TVM) != 0)) {
@@ -3375,6 +3421,31 @@ void Ref_cpu::RV32CSR() {
         exception(inst_tval());
         return;
       }
+      tlb_flush();
+      state.pc = next_pc;
+      return;
+    }
+    if (Instruction == INST_SFENCE_W_INVAL || Instruction == INST_SFENCE_INVAL_IR) {
+      // Svinval spec / Spike: SFENCE.W.INVAL & SFENCE.INVAL.IR trap in U-mode only (NOT on TVM=1 in S-mode).
+      if (privilege == RISCV_MODE_U) {
+        illegal_exception = true;
+        exception(inst_tval());
+        return;
+      }
+      state.pc = next_pc;
+      return;
+    }
+    illegal_exception = true;
+    exception(inst_tval());
+    return;
+  }
+
+  if (funct3 == 4) {
+    // Zimop: mop.r.0..31 & mop.rr.0..7 write 0 to rd (no side effects); all other SYSTEM funct3==4 trap illegal.
+    const bool is_zimop = ((Instruction & 0xB3C0707Fu) == 0x81C04073u) ||
+                          ((Instruction & 0xB200707Fu) == 0x82004073u);
+    if (is_zimop) {
+      if (rd != 0) state.gpr[rd] = 0;
       state.pc = next_pc;
       return;
     }
@@ -3438,22 +3509,43 @@ void Ref_cpu::RV32CSR() {
       csr_addr != number_satp && csr_addr != number_mhartid &&
       csr_addr != number_mvendorid && csr_addr != number_marchid &&
       csr_addr != number_mimpid && csr_addr != number_mconfigptr &&
-      csr_addr != number_misa) {
+      csr_addr != number_misa && csr_addr != number_menvcfg &&
+      csr_addr != number_senvcfg && csr_addr != number_stimecmp &&
+      csr_addr != number_mcounteren && csr_addr != number_scounteren &&
+      csr_addr != number_mcountinhibit && csr_addr != number_mcycle &&
+      csr_addr != number_minstret && csr_addr != number_cycle &&
+      csr_addr != number_time && csr_addr != number_instret) {
     illegal_exception = true;
 #ifdef ENABLE_SPIKE
-    force_sync = true;   // Spike implements CSRs this model does not (mcycle, mhpmcounter*, menvcfg, ...): it must not execute the access; take our trap state instead
+    force_sync = true;   // Spike implements CSRs this model does not (mhpmcounter*, ...): it must not execute the access; take our trap state instead
 #endif
     exception(inst_tval());
     return;
   } else {
     // D01: CSR privilege check (csr_addr[9:8] > privilege) + mstatus.TVM=1 S-mode satp trap.
     // D02: Read-only CSR (csr_addr[11:10] == 2'b11) write traps illegal_inst.
+    // Sstc: S-mode stimecmp access requires menvcfg.STCE == 1 && mcounteren.TM == 1.
+    // Zicntr: S-mode cycle/time/instret requires mcounteren[bit]; U-mode requires mcounteren[bit] && scounteren[bit].
     const uint32_t csr_min_priv = (csr_addr >> 8) & 3u;
     const bool csr_is_ro = ((csr_addr >> 10) & 3u) == 3u;
     const bool tvm_satp_illegal =
         (csr_addr == number_satp) && (privilege == RISCV_MODE_S) &&
         ((state.csr[csr_mstatus] & MSTATUS_TVM) != 0);
-    if (privilege < csr_min_priv || (we && csr_is_ro) || tvm_satp_illegal) {
+    const bool stimecmp_illegal =
+        (csr_addr == number_stimecmp) && (privilege == RISCV_MODE_S) &&
+        (!sstc_enabled() || ((ext_csr[3] & 2u) == 0));
+    bool counter_illegal = false;
+    if (csr_addr == number_cycle || csr_addr == number_time ||
+        csr_addr == number_instret) {
+      const uint32_t cbit = csr_addr - number_cycle;  // 0=CY, 1=TM, 2=IR
+      if (privilege == RISCV_MODE_S) {
+        counter_illegal = ((ext_csr[3] >> cbit) & 1u) == 0;
+      } else if (privilege == RISCV_MODE_U) {
+        counter_illegal = (((ext_csr[3] & ext_csr[4]) >> cbit) & 1u) == 0;
+      }
+    }
+    if (privilege < csr_min_priv || (we && csr_is_ro) || tvm_satp_illegal ||
+        stimecmp_illegal || counter_illegal) {
       if (external_csr_read.valid && external_csr_read.address == csr_addr) {
         external_csr_read = {};
       }
@@ -3475,6 +3567,68 @@ void Ref_cpu::RV32CSR() {
         force_sync = true;
       }
 #endif
+      state.pc = next_pc;
+      return;
+    }
+
+    if (csr_addr == number_menvcfg || csr_addr == number_senvcfg ||
+        csr_addr == number_stimecmp || csr_addr == number_mcounteren ||
+        csr_addr == number_scounteren || csr_addr == number_mcountinhibit ||
+        csr_addr == number_mcycle || csr_addr == number_minstret ||
+        csr_addr == number_cycle || csr_addr == number_time ||
+        csr_addr == number_instret) {
+      const bool use_ext_ov =
+          external_csr_read.valid && external_csr_read.address == csr_addr;
+      int eidx = -1;
+      xlen_t old_val = 0;
+      switch (csr_addr) {
+      case number_menvcfg:       eidx = 0; old_val = ext_csr[0]; break;
+      case number_senvcfg:       eidx = 1; old_val = ext_csr[1]; break;
+      case number_stimecmp:      eidx = 2; old_val = ext_csr[2]; break;
+      case number_mcounteren:    eidx = 3; old_val = ext_csr[3]; break;
+      case number_scounteren:    eidx = 4; old_val = ext_csr[4]; break;
+      case number_mcountinhibit: eidx = 5; old_val = ext_csr[5]; break;
+      case number_mcycle:        eidx = 6; old_val = ext_csr[6]; break;
+      case number_minstret:      eidx = 7; old_val = ext_csr[7]; break;
+      case number_cycle:         old_val = ext_csr[6]; break;
+      case number_time:          old_val = ref_timer_now(sim_time); break;
+      case number_instret:       old_val = ext_csr[7]; break;
+      default: break;
+      }
+      const xlen_t obs_val = use_ext_ov ? external_csr_read.value : old_val;
+      if (re) {
+        state.gpr[rd] = obs_val;
+      }
+      if (we && eidx >= 0) {
+        const xlen_t new_val = apply_csr_op(old_val, wdata);
+        if (csr_addr == number_menvcfg) {
+          ext_csr[0] = new_val & kMenvcfgWmask;
+          if (sstc_enabled()) {
+            state.csr[csr_mip] &= ~xlen_t(MIP_STIP);  // Sstc: clear sw stip when STCE=1 (matches Spike)
+          }
+          state.csr[csr_sip] = visible_sip();
+        } else if (csr_addr == number_senvcfg) {
+          ext_csr[1] = new_val & kSenvcfgWmask;
+        } else if (csr_addr == number_stimecmp) {
+          ext_csr[2] = new_val;
+          state.csr[csr_sip] = visible_sip();
+        } else if (csr_addr == number_mcounteren) {
+          ext_csr[3] = new_val & kCounterenWmask;
+        } else if (csr_addr == number_scounteren) {
+          ext_csr[4] = new_val & kCounterenWmask;
+        } else if (csr_addr == number_mcountinhibit) {
+          ext_csr[5] = new_val & kMcountinhibitWmask;
+        } else if (csr_addr == number_mcycle) {
+          ext_csr[6] = new_val;
+          mcycle_written = true;
+        } else if (csr_addr == number_minstret) {
+          ext_csr[7] = new_val;
+          minstret_written = true;
+        }
+      }
+      if (use_ext_ov) {
+        external_csr_read = {};
+      }
       state.pc = next_pc;
       return;
     }
@@ -3525,7 +3679,8 @@ void Ref_cpu::RV32CSR() {
 
       } else if (csr_idx == csr_mip || csr_idx == csr_sip) {
         // D11: mip software write mask is 0x222 (SSIP/STIP/SEIP only; MSIP/MTIP/MEIP are RO).
-        const xlen_t mip_mask = kMipWriteMask;
+        // Sstc: when menvcfg.STCE == 1, mip.STIP is read-only to software (driven by mtime >= stimecmp).
+        const xlen_t mip_mask = sstc_enabled() ? (kMipWriteMask & ~xlen_t(MIP_STIP)) : kMipWriteMask;
         const xlen_t sip_mask = delegated_s_bits(state);
 
         if (csr_idx == csr_sip) {
